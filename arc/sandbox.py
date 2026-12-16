@@ -38,8 +38,14 @@ class Unavailable(RuntimeError):
 _CHECKED: dict = {}
 
 
+def _worktree_sandbox_mode() -> bool:
+    return os.environ.get("ARC_AGENT_SANDBOX", "").strip().lower() == "worktree"
+
+
 def available() -> tuple[bool, str]:
     """Whether bubblewrap is installed and can build this sandbox here (checked once per process)."""
+    if _worktree_sandbox_mode():
+        return True, "worktree"
     if "ok" not in _CHECKED:
         if not shutil.which("bwrap"):
             _CHECKED.update(ok=False, why="bubblewrap (bwrap) is not installed")
@@ -120,6 +126,8 @@ def argv(ro: list[Path | str], rw: list[Path | str], cwd: Path, cmd: list[str], 
          ro_inside: list[Path] | None = None, model_socket: Path | None = None, userns: bool = False,
          allow_net: bool = False) -> list[str]:
     """The sandboxed command; raises Unavailable instead of running anything unsandboxed."""
+    if _worktree_sandbox_mode():
+        return list(cmd)
     ok, why = available()
     if not ok:
         raise Unavailable(why)

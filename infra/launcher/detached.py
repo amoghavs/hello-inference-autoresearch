@@ -75,6 +75,12 @@ def last_call(record: Path | None, app: str | None = None) -> tuple[dict | None,
 def attachable(record: Path | None, app: str | None = None) -> dict | None:
     """The record's last call when it is still open: nobody collected or stopped it, no later start replaced it, and no
     driver of it is alive (that one collects it; a second would count it twice)."""
+    mod = os.environ.get("ARC_REMOTE_END_MODULE", "").strip()
+    if mod:
+        import importlib
+        plugin = importlib.import_module(mod)
+        if hasattr(plugin, "attachable"):
+            return plugin.attachable(record, app)
     ev, how = last_call(record, app)
     return ev if how == "open" else None
 

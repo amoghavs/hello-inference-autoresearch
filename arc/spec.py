@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import re
 import time
 from pathlib import Path
@@ -57,6 +58,9 @@ for _name, _g in _MODAL.items():
         _size, _dname, _link = _DOMAIN[_name]
         GPUS[_name] = {**_g, "launchable": True, "domain": _dname, "domain_size": _size, "max_gpus": 8,
                        "link_gbs": _link, "price_source": "modal.com/pricing, list price per GPU-hour, checked 2026-12-01"}
+_gpu_mem_override = os.environ.get("ARC_GPU_MEM_GB", "").strip()
+if _gpu_mem_override.isdigit() and "H100" in GPUS:
+    GPUS["H100"]["mem_gb"] = int(_gpu_mem_override)
 PRICE_SOURCE = "modal.com/pricing (list price per GPU-hour, 2026-12-01) where Modal sells the part; else a labelled estimate"
 # Stage v0 (docs/researcher_spec.md): does Resin run the model, and if so start it, serve it and measure it on the fixed
 # benchmark's harness, trace, time and loads ("v0 metrics", docs/benchmark_fixed.md): speculative decoding off, prefix
