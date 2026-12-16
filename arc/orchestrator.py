@@ -5498,6 +5498,19 @@ class Orchestrator:
         tag = tag or f"integration-r{self.round_no}"
         try:
             res = self._reuse_integration_result(integ, tag)
+            if (
+                res is None
+                and os.environ.get("ARC_SKIP_SINGLE_MERGE_REEVAL", "").strip() == "1"
+                and len(merged) == 1
+                and len(confirmed) == 1
+                and confirmed[0].get("request")
+            ):
+                gate_p = self.dir / "jobs" / str(confirmed[0]["request"]) / "result.json"
+                if gate_p.is_file():
+                    cand_res = json.loads(gate_p.read_text())
+                    if not cand_res.get("error") and (cand_res.get("points") or []):
+                        res = cand_res
+                        self.log(f"skipping single-winner merge re-eval; reusing gate result {confirmed[0]['request']}")
             if res is None:
                 res = self.engine_job(integ, tag=tag, diagnostic=True)
             v = self.judge(res) if not res.get("error") else {"verdict": "failed", "reason": res["error"][:400]}
