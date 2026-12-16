@@ -25,6 +25,9 @@ LAYOUT_FROM_PLAN = True
 PORTS = [
     {"repo": "deepseek-ai/DeepSeek-V4.1-Flash", "gpus": ("H200",), "count": 4, "name": "deepseek-v41-hopper",
      "family": "deepseek_v41", "runner": "lane A Hopper port", "where": "infra/h200 (ADP4 x EP4, stage 1)"},
+    {"repo": "Qwen/Qwen4-35B-A3B-FP8", "gpus": ("H100",), "count": 1, "name": "qwen4-35b-a3b-fp8",
+     "family": "qwen4", "runner": "H100 96GB PLE-offload port",
+     "where": "engine/resin/models/cuda/resin_models_cuda/qwen4"},
 ]
 
 
@@ -143,6 +146,13 @@ def resin_runner(model: str, gpu: str, count: int, resin: Path = RESIN) -> dict:
                 "reason": f"no Resin runner for {model}: needs a port lane"}
     fits = [s for s in specs if gpu in s["supported_gpus"]]
     if not fits:
+        for p in PORTS:
+            if _norm(p["repo"]) == want and gpu in p["gpus"] and count == p["count"]:
+                s = specs[0]
+                return {"supported": True, "name": p["name"], "family": p["family"], "revision": s["revision"],
+                        "runner": p["runner"], "context_length": s.get("context_length"),
+                        "topology": s.get("topology"), "engine": s.get("engine"), "standins": [],
+                        "reason": f"stack port: {p['where']}"}
         s = specs[0]
         return {"supported": False, "name": s["name"], "family": s["family"], "revision": s["revision"],
                 "runner": f"resin {s['family']}",

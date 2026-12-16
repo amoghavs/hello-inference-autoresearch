@@ -55,6 +55,15 @@ from arc.anchor import Anchor, Tampered
 from arc import gpu_lease, runs
 from arc.gpu_lease import CANONICAL, ROOT, adopted_lease
 
+def _custom_job_module() -> str | None:
+    mod = os.environ.get("ARC_JOB_MODULE", "").strip()
+    return mod or None
+
+
+def _offline_mode() -> bool:
+    return os.environ.get("ARC_OFFLINE", "").strip() == "1"
+
+
 CODE = Path(__file__).resolve().parents[1]  # the checkout this orchestrator runs from: its jobs run the same code
 from arc import kernel_loop, overhead_loop
 from arc.decider import Decider
@@ -790,7 +799,7 @@ class Orchestrator:
             self.check(0 if name in ("agentx", "resin") else self.job_cost(name, params))
             if name in ("agentx", "resin"):
                 self.must_fit(name, params)
-            if not GPUS[self.spec.hardware.gpu]["modal"]:
+            if not GPUS[self.spec.hardware.gpu]["modal"] and not _custom_job_module():
                 why = (f"{self.spec.hardware.gpu} has no execution backend on this launcher yet; the plan and the CPU "
                        f"phases are done, and resume continues once a backend offers it")
                 self.rec("phases", "phase_waiting", phase=self.current, summary=why)
@@ -810,7 +819,8 @@ class Orchestrator:
         attach = detached.attachable(remote_end.record_of(d / "result.json"), app_name(self.rid, app_job(name, params)))
         if not attach:
             (d / "params.json").write_text(json.dumps(params, indent=1, default=str))
-        argv = [PY, "-m", "infra.launcher.job", name, "--run", self.rid, "--params", str(d / "params.json"),
+        job_module = _custom_job_module() or "infra.launcher.job"
+        argv = [PY, "-m", job_module, name, "--run", self.rid, "--params", str(d / "params.json"),
                 "--out", str(d / "result.json"), *(["--attach"] if attach else [])]
         # an earlier attempt's result (a yielded try, or a job whose orchestrator died before reading it, as when a run is
         # resumed) is set aside, so it is never read as this attempt's
@@ -5262,7 +5272,7 @@ class Orchestrator:
                 diagnosis=diag,
                 existing_levers=sorted(states.keys()),
                 rejected_summary=rejected,
-                use_web_research=not self.dry,
+                use_web_research=(not self.dry) and (not _offline_mode()),
                 use_llm_architect=not self.dry,
                 mock=bool(self.mock_agents or self.dry),
             )

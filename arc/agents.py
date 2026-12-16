@@ -570,7 +570,7 @@ def start(rid: str, agent: str, lane: str, brief: str, cwd: Path, *, mock: bool,
         cmd = agy_argv(
             brief,
             read_only=read_only,
-            add_dir=add_dir if read_only else None,
+            add_dir=add_dir if read_only else cwd,
             settings_path=settings_path,
             model=model,
             resume_session=resume_session,
@@ -616,9 +616,10 @@ def start(rid: str, agent: str, lane: str, brief: str, cwd: Path, *, mock: bool,
             raise SandboxUnavailable(f"{q} is a link or leads out of the clone; the agent's clone is not started")
     ro_inside.append(home / ".claude" / "settings.json")
     argv = sandbox.argv(ro, rw, cwd, cmd, env, ro_inside=ro_inside, model_socket=use_socket, allow_net=allow_net)
+    pop_env = {**os.environ, **env} if sandbox._worktree_sandbox_mode() else {"PATH": "/usr/bin:/bin"}
     with open(stream, "ab") as out, open(d / "stderr.log", "ab") as err:
         p = subprocess.Popen(argv, cwd=str(cwd), stdout=out, stderr=err, stdin=subprocess.DEVNULL,
-                             env={"PATH": "/usr/bin:/bin"}, start_new_session=True)
+                             env=pop_env, start_new_session=True)
     (d / "pid").write_text(str(p.pid))
     return {"agent": agent, "lane": lane, "pid": p.pid, "session": session, "worktree": str(cwd),
             "mode": mode_name, "stream_file": str(stream.relative_to(ROOT)),

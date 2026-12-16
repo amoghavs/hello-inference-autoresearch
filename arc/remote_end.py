@@ -249,11 +249,22 @@ def by_id(app_id: str) -> str:
     return "no answer"
 
 
+def _remote_end_plugin():
+    mod = os.environ.get("ARC_REMOTE_END_MODULE", "").strip()
+    if not mod:
+        return None
+    import importlib
+    return importlib.import_module(mod)
+
+
 def look(app: str, ids: set[str] = frozenset(), by_name: bool = True) -> dict | None:
     """What Modal says about a job's apps (one of these recorded ids, or, `by_name`, any app of this exact name):
     {"running": ids not stopped, or with a task or a container left, "named": those with this name, "missing": recorded
     ids it does not list}. None when Modal did not answer: a list that can't be read is never an ended job, nor is an app
     it doesn't list."""
+    plugin = _remote_end_plugin()
+    if plugin is not None and hasattr(plugin, "look"):
+        return plugin.look(app, ids, by_name=by_name)
     apps, boxes = _ask("app"), _ask("container")
     if not apps or boxes is None:  # this account always has apps: an empty app list is not an answer
         return None
@@ -272,6 +283,10 @@ def look(app: str, ids: set[str] = frozenset(), by_name: bool = True) -> dict | 
 
 
 def stop(app_id: str) -> None:
+    plugin = _remote_end_plugin()
+    if plugin is not None and hasattr(plugin, "stop"):
+        plugin.stop(app_id)
+        return
     with contextlib.suppress(OSError, subprocess.SubprocessError):  # look() is asked again
         subprocess.run([MODAL, "app", "stop", "--yes", app_id], capture_output=True, timeout=90, start_new_session=True)
 
