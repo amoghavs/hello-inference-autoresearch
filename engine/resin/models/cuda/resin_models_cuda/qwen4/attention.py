@@ -18,6 +18,7 @@ paged prefill instead (identical math).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,14 +28,23 @@ from torch import Tensor
 from resin_models_cuda.qwen4.cache import Qwen4DeviceCache
 from resin_models_cuda.qwen4.indexing import (
     QsaGeometry,
-    place_part_pages,
     select_blocks,
     sparse_pages,
+    sparse_pages_to_csr_triton,
     stack_page_lists,
     verify_rows,
 )
 from resin_models_cuda.qwen4.qsa_decode import qsa_decode, unit_rows
-from resin_models_cuda.qwen4.qsa_scores import block_scores, index_page_rows, select_from_scores
+from resin_models_cuda.qwen4.qsa_scores import (
+    block_keys_triton,
+    block_scores,
+    block_scores_prefill_triton,
+    index_page_rows,
+    select_from_scores,
+)
+
+_PREFILL_SCORE_CHUNK_ELEMS = 64 * 1024 * 1024  # 256 MiB FP32 score buffer cap per chunk
+_FUSED_TAIL_QUERIES = 8  # <= 8 queries on one row stay on single-kernel fused decode scoring
 
 
 def sigmoid_gate(output: Tensor, gate: Tensor) -> Tensor:
@@ -79,6 +89,16 @@ def block_keys(
     row has not completed read whatever its page table points at; callers mask them.
     """
     rows = cache.groups[0].slab_ids.shape[0]
+    if (
+        cache.index_rows.is_cuda
+        and cache.index_rows.dtype == torch.bfloat16
+        and cos.dtype == torch.bfloat16
+        and sin.dtype == torch.bfloat16
+    ):
+        page_rows = index_page_rows(cache, rows, num_blocks, block)
+        return block_keys_triton(
+            cache.index_rows, page_rows, layer, num_blocks, norm_weight, eps, cos, sin, block
+        )
     positions = torch.arange(num_blocks * block, device=cos.device).expand(rows, -1)
     raw = cache.index_rows[cache.index_key_rows(layer, positions)]
     pooled = raw.view(rows, num_blocks, block, -1).float().mean(2).to(raw.dtype)
@@ -174,6 +194,7 @@ class QsaSparseRun:
         self.geometry = geometry
         self.positions = positions
         self.num_blocks = num_blocks
+        self.is_dense_qsa = num_blocks <= geometry.top_blocks
         # Speculative verification: each cache row's T queries (row-major) score and
         # attend like decode queries, each against its own row's page table.
         self.queries_per_row = queries_per_row
@@ -213,14 +234,19 @@ class QsaSparseRun:
     ) -> tuple[Tensor, Tensor]:
         """Top blocks per query: (block ids [N, top] best first, valid counts [N]).
 
-        One query per cache row (decode) scores blocks with the fused kernel over
-        each row's complete blocks; a short prompt tail (one row, <= 64 queries)
-        also takes the fused kernel to avoid eager block-key materialization.
+        One query per cache row (decode/verify) or a tiny single-row tail (<= 8 queries)
+        scores blocks in one fused kernel; longer single-row prompt parts materialize
+        block keys once via ``block_keys_triton`` and score queries with the tiled BF16
+        Tensor-Core kernel ``block_scores_prefill_triton``.
         """
         geometry = self.geometry
         rows = self.cache.groups[0].slab_ids.shape[0]
         queries = index_query.shape[0]
-        if self.queries_per_row is not None or rows == queries or (rows == 1 and queries <= 64):
+        if (
+            self.queries_per_row is not None
+            or rows == queries
+            or (rows == 1 and queries <= _FUSED_TAIL_QUERIES)
+        ):
             if self.page_rows is None:
                 base_pages = index_page_rows(self.cache, rows, self.num_blocks, geometry.block)
                 if self.queries_per_row is not None:
@@ -236,27 +262,71 @@ class QsaSparseRun:
             return select_from_scores(
                 scores, self.positions, geometry.block, geometry.top_blocks, sorted=sorted
             )
-        keys = block_keys(
-            self.cache, layer, self.num_blocks, norm_weight, eps,
-            block_cos, block_sin, geometry.block,
+        if self.page_rows is None:
+            self.page_rows = index_page_rows(self.cache, rows, self.num_blocks, geometry.block)
+        keys = block_keys_triton(
+            self.cache.index_rows,
+            self.page_rows,
+            layer,
+            self.num_blocks,
+            norm_weight,
+            eps,
+            block_cos,
+            block_sin,
+            geometry.block,
         )
+        if rows == 1:
+            scale = 1.0 / math.sqrt(keys.shape[-1])
+            top = min(geometry.top_blocks, self.num_blocks)
+            step = (
+                queries
+                if self.num_blocks == 0
+                else max(64, (_PREFILL_SCORE_CHUNK_ELEMS // self.num_blocks) // 64 * 64)
+            )
+            if queries <= step:
+                scores = block_scores_prefill_triton(
+                    index_query, keys, self.positions, geometry.block, scale
+                )
+                return select_from_scores(
+                    scores, self.positions, geometry.block, geometry.top_blocks, sorted=sorted
+                )
+            chunks = []
+            for start in range(0, queries, step):
+                end = min(queries, start + step)
+                scores = block_scores_prefill_triton(
+                    index_query[start:end], keys, self.positions[start:end], geometry.block, scale
+                )
+                chunks.append(torch.topk(scores, top, dim=-1, sorted=sorted).indices)
+            complete = torch.div(self.positions + 1, geometry.block, rounding_mode="floor")
+            return torch.cat(chunks), torch.clamp(complete, max=top)
         return select_blocks(index_query, keys, self.positions, geometry)
 
     def run(
         self,
         layer: int,
         query: Tensor,
-        index_query: Tensor,
+        index_query: Tensor | None,
         norm_weight: Tensor,
         eps: float,
         block_cos: Tensor,
         block_sin: Tensor,
     ) -> Tensor:
-        """query [N, H, D]; index_query [N, H_idx, d]. Returns [N, H, D]."""
+        """query [N, H, D]; index_query [N, H_idx, d] (or None when dense). Returns [N, H, D]."""
         geometry = self.geometry
-        selected, counts = self.select(
-            layer, index_query, norm_weight, eps, block_cos, block_sin
-        )
+        if self.is_dense_qsa:
+            selected = (
+                torch.arange(self.top, device=query.device)
+                .unsqueeze(0)
+                .expand(query.shape[0], -1)
+            )
+            counts = torch.div(
+                self.positions + 1, geometry.block, rounding_mode="floor"
+            ).clamp(max=self.top)
+        else:
+            assert index_query is not None
+            selected, counts = self.select(
+                layer, index_query, norm_weight, eps, block_cos, block_sin
+            )
         layer_pages = layer * geometry.pages_per_unit
         if self.graph is None:
             indptr, base, last = sparse_pages(
@@ -282,7 +352,7 @@ class QsaSparseRun:
         layer: int,
         query: Tensor,
         gate: Tensor,
-        index_query: Tensor,
+        index_query: Tensor | None,
         norm_weight: Tensor,
         eps: float,
         block_cos: Tensor,
@@ -298,9 +368,13 @@ class QsaSparseRun:
         rows = self.cache.groups[0].slab_ids.shape[0]
         if query.shape[0] != self.decode_queries:
             raise ValueError("split QSA decode takes one query per cache row (T when verifying)")
-        selected, _ = self.select(
-            layer, index_query, norm_weight, eps, block_cos, block_sin, sorted=False
-        )
+        if self.is_dense_qsa:
+            selected = None
+        else:
+            assert index_query is not None
+            selected, _ = self.select(
+                layer, index_query, norm_weight, eps, block_cos, block_sin, sorted=False
+            )
         if self.units is None:
             self.units = self._per_query(
                 unit_rows(self.cache, rows, self.num_blocks, geometry.block)
@@ -317,6 +391,8 @@ class QsaSparseRun:
             scale=geometry.softmax_scale,
             block=geometry.block,
             pdl=pdl,
+            dense=self.is_dense_qsa,
+            top=self.top,
         )
 
 
@@ -351,6 +427,7 @@ class QsaPromptRun:
         )
         device = parts[0].run.positions.device
         self.pages = torch.empty(self.lists.entries, dtype=torch.int32, device=device)
+        self.indptr_device = self.lists.indptr.to(device=device)
         _plan(wrapper, self.lists.indptr, self.pages, self.lists.last, geometry)
         self.keys4, self.values4 = parts[0].run.keys4, parts[0].run.values4
 
@@ -363,15 +440,25 @@ class QsaPromptRun:
             raise ValueError("QSA prompt queries disagree with the planned parts")
         geometry = self.geometry
         layer_pages = layer * geometry.pages_per_unit
-        for part, span, (first, stop) in zip(
-            self.parts, lists.spans, lists.query_spans, strict=True
-        ):
+        for part, (first, stop) in zip(self.parts, lists.query_spans, strict=True):
             run = part.run
-            selected, counts = run.select(
+            selected, _ = run.select(
                 layer, index_query[first:stop], norm_weight, eps, *part.rotary
             )
-            _, base, _ = sparse_pages(run.cache, selected, counts, run.positions, geometry)
-            place_part_pages(self.pages, base, span, layer_pages)
+            if run.units is None:
+                rows = run.cache.groups[0].slab_ids.shape[0]
+                run.units = unit_rows(run.cache, rows, run.num_blocks, geometry.block)
+            sparse_pages_to_csr_triton(
+                self.pages,
+                self.indptr_device,
+                selected,
+                run.positions,
+                run.units,
+                layer_pages,
+                geometry.block,
+                geometry.pages_per_unit,
+                query_offset=first,
+            )
         return self.wrapper.run(query, (self.keys4, self.values4))
 
 

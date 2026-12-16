@@ -99,6 +99,7 @@ def _qsa_split_kernel(
     QUERY_ROWS: tl.constexpr,
     STAGES: tl.constexpr,
     USE_PDL: tl.constexpr,
+    DENSE: tl.constexpr,
 ):
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -117,6 +118,7 @@ def _qsa_split_kernel(
     entries = count + (tail > 0).to(count.dtype)
     first = split * SPLIT_ENTRIES
     stop = tl.minimum(first + SPLIT_ENTRIES, entries)
+    token_stop = tl.minimum(reach, stop * BLOCK)
     query_rows = row * HEADS + kv_head * group + heads
     q = tl.load(query + query_rows[:, None] * DIM + dims[None, :], mask=head_ok[:, None], other=0.0)
     m_i = tl.full([QUERY_ROWS], float("-inf"), tl.float32)
@@ -125,15 +127,24 @@ def _qsa_split_kernel(
     # Every step starts below `stop`, so its entry `start` holds at least one token and m_new is finite. A loop
     # without branches lets Triton pipeline the gathers over STAGES steps.
     for start in tl.range(first, stop, ENTRIES, num_stages=STAGES):
-        entry = start + lanes // BLOCK
-        offset = lanes % BLOCK
-        chosen = entry < count
-        block = tl.load(selected + row * selected_stride + entry, mask=chosen, other=0)
-        block = tl.where(chosen, block, complete)  # the entry after the selected ones is the tail
-        valid = (entry < stop) & (chosen | (offset < tail))
-        token = block * BLOCK + offset
-        unit = tl.load(units + row * units_stride + token // PAGE, mask=valid, other=0) + layer
-        address = unit.to(tl.int64) * unit_stride + (token % PAGE) * token_stride + kv_head * DIM
+        if DENSE:
+            # ENTRIES * BLOCK (32) contiguous tokens sit inside one PAGE (128)-token KV unit:
+            # one scalar unit load per step and 100% coalesced sequential KV reads.
+            base_token = start * BLOCK
+            token = base_token + lanes
+            valid = token < token_stop
+            unit = tl.load(units + row * units_stride + base_token // PAGE) + layer
+            address = unit.to(tl.int64) * unit_stride + (base_token % PAGE + lanes) * token_stride + kv_head * DIM
+        else:
+            entry = start + lanes // BLOCK
+            offset = lanes % BLOCK
+            chosen = entry < count
+            block = tl.load(selected + row * selected_stride + entry, mask=chosen, other=0)
+            block = tl.where(chosen, block, complete)  # the entry after the selected ones is the tail
+            valid = (entry < stop) & (chosen | (offset < tail))
+            token = block * BLOCK + offset
+            unit = tl.load(units + row * units_stride + token // PAGE, mask=valid, other=0) + layer
+            address = unit.to(tl.int64) * unit_stride + (token % PAGE) * token_stride + kv_head * DIM
         k = tl.load(keys + address[:, None] + dims[None, :], mask=valid[:, None], other=0.0)
         v = tl.load(values + address[:, None] + dims[None, :], mask=valid[:, None], other=0.0)
         s = tl.dot(q, tl.trans(k)) * scale
@@ -226,19 +237,21 @@ def qsa_decode(
     values: Tensor,
     units: Tensor,
     layer: int,
-    selected: Tensor,
+    selected: Tensor | None,
     positions: Tensor,
     *,
     scale: float,
     block: int,
     pdl: bool,
+    dense: bool = False,
+    top: int | None = None,
 ) -> Tensor:
     """Gated QSA decode attention: [rows, heads * dim] = attention(query) * sigmoid(gate), in query's dtype.
 
     query [rows, heads, dim] (normed, rotated); gate [rows, heads, dim] (unit stride on dim); keys / values
     [units, PAGE, kv_heads, dim] views of the KV arena with equal strides; units [rows, pages] layer 0's unit per
-    page (``unit_rows``); selected [rows, top] block ids, best first, of which the first min(complete, top) are
-    read; positions [rows] each query's position.
+    page (``unit_rows``); selected [rows, top] block ids (or None when ``dense=True``), best first, of which the
+    first min(complete, top) are read; positions [rows] each query's position.
     """
     rows, heads, dim = query.shape
     _, page, kv_heads, key_dim = keys.shape
@@ -246,6 +259,8 @@ def qsa_decode(
         raise ValueError(f"unsupported QSA decode geometry heads={heads} kv_heads={kv_heads} dim={dim}")
     if page != PAGE_TOKENS or PAGE_TOKENS % block:
         raise ValueError(f"QSA decode needs {PAGE_TOKENS}-token pages of whole {block}-token blocks")
+    if dense and PAGE_TOKENS % (ENTRIES * block):
+        raise ValueError(f"dense QSA decode needs {PAGE_TOKENS}-token pages divisible by {ENTRIES * block}")
     if values.shape != keys.shape or values.stride() != keys.stride():
         raise ValueError("keys and values views disagree")
     if keys.stride(3) != 1 or keys.stride(2) != dim:
@@ -254,12 +269,25 @@ def qsa_decode(
         raise ValueError("query must be contiguous and gate [rows, heads, dim] with unit dim stride")
     if query.dtype != keys.dtype or gate.dtype != query.dtype or values.dtype != keys.dtype:
         raise ValueError("query, gate, keys and values must share one dtype")
-    if units.shape[0] != rows or units.stride(1) != 1 or selected.shape[0] != rows or selected.stride(1) != 1:
+    if units.shape[0] != rows or units.stride(1) != 1:
         raise ValueError("units and selected must be [rows, ...] with unit column stride")
     if positions.shape != (rows,):
         raise ValueError("one position per query row")
-    top = selected.shape[1]
-    split_entries, splits = split_plan(rows, kv_heads, top)
+    if dense:
+        if selected is None:
+            if top is None or top < 1:
+                raise ValueError("dense QSA decode needs top >= 1 when selected is None")
+            selected_arg, selected_stride, resolved_top = positions, 0, top
+        else:
+            if selected.shape[0] != rows or selected.stride(1) != 1:
+                raise ValueError("units and selected must be [rows, ...] with unit column stride")
+            selected_arg, selected_stride = selected, selected.stride(0)
+            resolved_top = selected.shape[1] if top is None else top
+    else:
+        if selected is None or selected.shape[0] != rows or selected.stride(1) != 1:
+            raise ValueError("units and selected must be [rows, ...] with unit column stride")
+        selected_arg, selected_stride, resolved_top = selected, selected.stride(0), selected.shape[1]
+    split_entries, splits = split_plan(rows, kv_heads, resolved_top)
     warps, stages = launch_config(rows)
     part_out = torch.empty((rows, heads, splits, dim), dtype=torch.float32, device=query.device)
     part_lse = torch.empty((rows, heads, splits), dtype=torch.float32, device=query.device)
@@ -271,8 +299,8 @@ def qsa_decode(
         values,
         units,
         units.stride(0),
-        selected,
-        selected.stride(0),
+        selected_arg,
+        selected_stride,
         positions,
         part_out,
         part_lse,
@@ -285,13 +313,14 @@ def qsa_decode(
         DIM=dim,
         BLOCK=block,
         PAGE=PAGE_TOKENS,
-        TOP=top,
+        TOP=resolved_top,
         SPLITS=splits,
         SPLIT_ENTRIES=split_entries,
         ENTRIES=ENTRIES,
         QUERY_ROWS=QUERY_ROWS,
         STAGES=stages,
         USE_PDL=pdl,
+        DENSE=dense,
         num_warps=warps,
         **launch,
     )

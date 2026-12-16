@@ -5,8 +5,7 @@ and the PLE n-gram context shifts. Kept free of ``resin`` imports so the referen
 checks in ``tests/test_qwen4_qsa.py`` run anywhere torch does.
 """
 
-from __future__ import annotations
-
+# No `from __future__ import annotations`: Triton's constexpr parser evaluates annotations.
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -15,7 +14,15 @@ from typing import Any
 import torch
 from torch import Tensor
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # pragma: no cover - CPU-only environments without triton
+    triton = None
+    tl = None
+
 PAGE_TOKENS = 128
+_CSR_BLOCK_E = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +216,138 @@ def place_part_pages(pages: Tensor, base: Tensor, span: tuple[int, int], layer_p
     torch.add(base[: end - start], layer_pages, out=pages[start:end])
 
 
+if triton is not None:
+
+    @triton.jit
+    def _sparse_pages_to_csr_kernel(
+        out_pages,
+        indptr,
+        selected,
+        selected_stride,
+        positions,
+        unit_rows,
+        unit_stride,
+        layer_pages,
+        top,
+        queries_per_row,
+        query_offset,
+        BLOCK: tl.constexpr,
+        PER_PAGE: tl.constexpr,
+        PAGES_PER_UNIT: tl.constexpr,
+        BLOCK_E: tl.constexpr,
+    ):
+        q = tl.program_id(0)
+        q_i64 = q.to(tl.int64)
+        pos = tl.load(positions + q_i64).to(tl.int32)
+        reach = pos + 1
+        complete = reach // BLOCK
+        tail = reach % BLOCK
+        count = tl.minimum(complete, top)
+        has_tail = tail > 0
+        length = count + has_tail.to(tl.int32)
+        dst_base = tl.load(indptr + (query_offset + q_i64)).to(tl.int64)
+        row = q_i64 // queries_per_row
+        row_units = unit_rows + row * unit_stride
+        sel_row = selected + q_i64 * selected_stride
+        for start in tl.range(0, length, BLOCK_E):
+            e = start + tl.arange(0, BLOCK_E)
+            is_sel = e < count
+            valid = e < length
+            blk_sel = tl.load(sel_row + e, mask=is_sel, other=0).to(tl.int32)
+            blk = tl.where(is_sel, blk_sel, complete)
+            page_id = blk // PER_PAGE
+            blk_in_page = blk % PER_PAGE
+            unit = tl.load(row_units + page_id, mask=valid, other=0).to(tl.int64)
+            page_val = (unit * PAGES_PER_UNIT + blk_in_page + layer_pages).to(tl.int32)
+            tl.store(out_pages + dst_base + e, page_val, mask=valid)
+
+
+def sparse_pages_to_csr_triton(
+    out_pages: Tensor,
+    indptr: Tensor,
+    selected: Tensor,
+    positions: Tensor,
+    unit_rows: Tensor,
+    layer_pages: int,
+    block: int,
+    pages_per_unit: int,
+    query_offset: int = 0,
+) -> None:
+    """Write layer-offset 4-token page IDs directly into CSR ``out_pages`` in one kernel.
+
+    Replaces ``sparse_pages`` + ``place_part_pages`` for a QSA part: reads ``selected``
+    [N, top], ``positions`` [N], precomputed ``unit_rows`` [R, pages] (layer 0 KV unit
+    per 128-token page), and writes each query's selected blocks + optional tail block
+    directly to ``out_pages[indptr[query_offset + q] : ...]``.
+    """
+    if selected.ndim != 2:
+        raise ValueError("selected must be [N, top]")
+    count, top = selected.shape
+    if count == 0:
+        return
+    if PAGE_TOKENS % block:
+        raise ValueError(f"PAGE_TOKENS={PAGE_TOKENS} must be divisible by block={block}")
+    per_page = PAGE_TOKENS // block
+    if out_pages.ndim != 1 or out_pages.dtype != torch.int32 or not out_pages.is_contiguous():
+        raise ValueError("out_pages must be a contiguous 1D int32 tensor")
+    if positions.shape != (count,):
+        raise ValueError("positions must have shape [N]")
+    if unit_rows.ndim != 2 or unit_rows.shape[0] < 1 or count % unit_rows.shape[0] != 0:
+        raise ValueError("unit_rows must be [R, pages] with N divisible by R")
+    if indptr.ndim != 1 or indptr.numel() < query_offset + count + 1:
+        raise ValueError("indptr does not cover [query_offset, query_offset + N]")
+    rows = unit_rows.shape[0]
+    queries_per_row = count // rows
+    if not out_pages.is_cuda or triton is None:
+        reach = positions.long() + 1
+        complete = torch.div(reach, block, rounding_mode="floor")
+        tail = torch.remainder(reach, block)
+        counts = complete.clamp(max=top)
+        has_tail = tail > 0
+        for q in range(count):
+            row = q // queries_per_row
+            c = int(counts[q])
+            dst = int(indptr[query_offset + q])
+            if c > 0:
+                blks = selected[q, :c].long()
+                units = unit_rows[row, torch.div(blks, per_page, rounding_mode="floor")].long()
+                vals = (
+                    units * pages_per_unit + torch.remainder(blks, per_page) + layer_pages
+                ).to(torch.int32)
+                out_pages[dst : dst + c] = vals
+            if bool(has_tail[q]):
+                blk = int(complete[q])
+                unit = int(unit_rows[row, blk // per_page])
+                out_pages[dst + c] = unit * pages_per_unit + (blk % per_page) + layer_pages
+        return
+    if not indptr.is_contiguous():
+        indptr = indptr.contiguous()
+    if selected.stride(1) != 1:
+        selected = selected.contiguous()
+    if not positions.is_contiguous():
+        positions = positions.contiguous()
+    if unit_rows.stride(1) != 1:
+        unit_rows = unit_rows.contiguous()
+    _sparse_pages_to_csr_kernel[(count,)](
+        out_pages,
+        indptr,
+        selected,
+        selected.stride(0),
+        positions,
+        unit_rows,
+        unit_rows.stride(0),
+        layer_pages,
+        top,
+        queries_per_row,
+        query_offset,
+        BLOCK=block,
+        PER_PAGE=per_page,
+        PAGES_PER_UNIT=pages_per_unit,
+        BLOCK_E=_CSR_BLOCK_E,
+        num_warps=4,
+    )
+
+
 def verify_rows(table: Tensor, queries_per_row: int) -> Tensor:
     """[rows, ...] per-cache-row table -> [rows * T, ...], one row per verify query.
 
@@ -257,6 +396,7 @@ __all__ = [
     "stack_page_lists",
     "select_blocks",
     "sparse_pages",
+    "sparse_pages_to_csr_triton",
     "state_after",
     "verify_rows",
 ]

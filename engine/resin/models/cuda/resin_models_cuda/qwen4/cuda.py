@@ -93,6 +93,7 @@ from resin_models_cuda.qwen4.cache import (
 from resin_models_cuda.qwen4.checkpoint import (
     DEFAULT_MODEL,
     load_model,
+    ple_cpu_offload,
     resolve_model_path,
 )
 from resin_models_cuda.qwen4.indexing import dense_head_length, state_after
@@ -107,8 +108,10 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger(__name__)
 _CACHE_WORKSPACE_BYTES = 512 * 1024**2
 _ACTIVATION_RESERVE_BYTES = 12 * 1024**3
+_PLE_OFFLOAD_ACTIVATION_RESERVE_BYTES = 6 * 1024**3
 _QSA_WORKSPACE_BYTES = 128 * 1024**2
 _QSA_SPLIT_GRAPH_WORKSPACE_BYTES = 8 * 1024**2
+_DENSE_GRAPH_WIDTH = 2048
 _COMPACT_GRAPH_WIDTH = 2560
 _SHORT_GRAPH_WIDTH = 4096
 _SHORT_PREFILL_TOKENS = 16
@@ -240,6 +243,7 @@ class _Attention:
     ):
         self.sparse, self.rotary = sparse, rotary
         self.split, self.split_rows, self.pdl = split, split_rows, pdl
+        self.is_dense_qsa = sparse.is_dense_qsa
         self.write_mask = write_mask
         self._kv_write_cache: dict[tuple[int, tuple[int, ...]], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
@@ -269,11 +273,16 @@ class _Attention:
         batch, tokens, heads, dim = query.shape
         if not self.split or (self.split_rows is not None and batch * tokens > self.split_rows):
             return sigmoid_gate(self.run(layer, query, index_query, norm_weight, eps), gate)
+        flat_index_query = (
+            None
+            if index_query is None
+            else index_query.reshape(batch * tokens, *index_query.shape[2:])
+        )
         output = self.sparse.decode_gated(
             layer,
             query.reshape(batch * tokens, heads, dim),
             gate.reshape(batch * tokens, heads, dim),
-            index_query.reshape(batch * tokens, *index_query.shape[2:]),
+            flat_index_query,
             norm_weight,
             eps,
             *self.rotary,
@@ -284,10 +293,15 @@ class _Attention:
     def run(self, layer, query, index_query, norm_weight, eps):
         batch, tokens, heads, dim = query.shape
         cos, sin = self.rotary
+        flat_index_query = (
+            None
+            if index_query is None
+            else index_query.reshape(batch * tokens, *index_query.shape[2:])
+        )
         output = self.sparse.run(
             layer,
             query.reshape(batch * tokens, heads, dim),
-            index_query.reshape(batch * tokens, *index_query.shape[2:]),
+            flat_index_query,
             norm_weight,
             eps,
             cos,
@@ -405,6 +419,7 @@ class Qwen4CudaRunner(Qwen3_5CudaRunner):
         self.parallel_groups = None
         self.prefill_chunk_size = prefill_chunk_size
         self.model_path = resolve_model_path(model, revision)
+        self._ple_cpu_offload = ple_cpu_offload()
         self._model, self.config, self.raw_config = load_model(
             self.model_path, device=self.device, include_mtp=drafting
         )
@@ -498,13 +513,18 @@ class Qwen4CudaRunner(Qwen3_5CudaRunner):
         torch.cuda.synchronize(self.device)
         free_memory, total_memory = torch.cuda.mem_get_info(self.device)
         reserved = 1 + graph_scratch_parent_count(self.cache_geometry.packings, max_batch_size)
+        activation_reserve = (
+            _PLE_OFFLOAD_ACTIVATION_RESERVE_BYTES
+            if self._ple_cpu_offload
+            else _ACTIVATION_RESERVE_BYTES
+        )
         capacity = plan_cache_capacity(
             total_memory,
             free_memory,
             gpu_memory_utilization,
             self.cache_geometry.slab_bytes,
             reserved_parent_count=reserved,
-            overhead_bytes=_CACHE_WORKSPACE_BYTES + _ACTIVATION_RESERVE_BYTES,
+            overhead_bytes=_CACHE_WORKSPACE_BYTES + activation_reserve,
         )
         slab_capacity = capacity.parent_capacity
         if cache_slab_capacity is not None:
@@ -581,13 +601,14 @@ class Qwen4CudaRunner(Qwen3_5CudaRunner):
             if drafting and self.cuda_graph_decode != "disabled"
             else ()
         )
-        # Add compact 2560- and 4096-token graph width buckets alongside max_seq_len so
-        # typical contexts (<= 2.5K / <= 4K) run QSA block scoring and top-k over 640 /
-        # 1,024 blocks instead of 10,240 blocks (saving ~700 us/step while keeping long
-        # contexts on max_seq_len).
+        # Add dense 2048-token (QSA indexer bypass) and compact 2560/4096-token graph width
+        # buckets alongside max_seq_len so contexts <= 2048 skip block scoring/top-k completely
+        # and contexts <= 2.5K / <= 4K score only 640 / 1,024 blocks.
         if self.cuda_graph_decode != "disabled":
             compact_widths = tuple(
-                w for w in (_COMPACT_GRAPH_WIDTH, _SHORT_GRAPH_WIDTH) if self.max_seq_len > w
+                w
+                for w in (_DENSE_GRAPH_WIDTH, _COMPACT_GRAPH_WIDTH, _SHORT_GRAPH_WIDTH)
+                if self.max_seq_len > w
             )
             if compact_widths:
                 short_decode = tuple(
@@ -612,6 +633,8 @@ class Qwen4CudaRunner(Qwen3_5CudaRunner):
             sp_batches = tuple(b for b in _SHORT_PREFILL_BATCHES if b <= max_batch_size)
             sp_width = min(self.max_seq_len, _COMPACT_GRAPH_WIDTH)
             sp_set = {(b, sp_width) for b in sp_batches}
+            if self.max_seq_len >= _DENSE_GRAPH_WIDTH and sp_width > _DENSE_GRAPH_WIDTH:
+                sp_set.update((b, _DENSE_GRAPH_WIDTH) for b in sp_batches)
             if self.max_seq_len > _SHORT_GRAPH_WIDTH and 1 in sp_batches:
                 sp_set.add((1, _SHORT_GRAPH_WIDTH))
             short_prefill_shapes = tuple(sorted(sp_set))
@@ -664,10 +687,13 @@ class Qwen4CudaRunner(Qwen3_5CudaRunner):
         # Read-back of what this runner serves (the engine log keeps it).
         _LOG.warning(
             "Qwen4 runner: draft_tokens=%d (drafter: %s), drafting decode batches <= %s, "
+            "ple_cpu_offload=%s (activation_reserve=%.1f GiB), "
             "speculative graph shapes %s, short_prefill shapes %s, chunk_prefill shapes %s",
             speculative_draft_tokens,
             "checkpoint MTP head" if drafting else "none",
             speculative_max_batch,
+            self._ple_cpu_offload,
+            activation_reserve / 2**30,
             speculative_shapes,
             short_prefill_shapes,
             chunk_prefill_shapes,
@@ -1269,9 +1295,10 @@ class Qwen4CudaRunner(Qwen3_5CudaRunner):
         cache.ple_conv_states[slots] = state_after(
             ple_window, accepted, geometry.ple_state_length
         )[:, None]
-        cache.target_hidden_states[slots] = multi.gather(
-            1, accepted[:, None, None].expand(-1, 1, multi.shape[-1])
-        ).squeeze(1)
+        if getattr(geometry, "include_mtp", self.speculative_draft_tokens > 0):
+            cache.target_hidden_states[slots] = multi.gather(
+                1, accepted[:, None, None].expand(-1, 1, multi.shape[-1])
+            ).squeeze(1)
 
     def _draft_step(self, cache, anchors, positions, seed, sample, attention) -> _DraftStep:
         """Draft k tokens, verify them with the target, commit, reseed.

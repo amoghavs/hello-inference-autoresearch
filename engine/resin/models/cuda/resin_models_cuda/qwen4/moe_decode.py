@@ -40,9 +40,12 @@ ROUTER_KSPLIT = 8       # K slices per router tile: 17 x 8 programs of one 256-w
 ROUTER_BK = 256
 ROUTER_WARPS = 8
 ROUTER_TILES = EXPERTS // ROUTER_BN + 1
-W13_BN = 32             # gate rows (and as many up rows) per w13 program
+W13_BN = 32             # gate rows (and as many up rows) per w13 program (rows < W13_PREQUANT_MIN_ROWS)
+W13_PREQUANT_BN = GROUP # 128: one quant group per w13 program with fused FP8 epilogue (rows >= 6)
+W13_PREQUANT_MIN_ROWS = 6
 W13_WARPS = 4
 W13_STAGES = 4
+W13_PREQUANT_STAGES = 3
 SHARED_BN = 16          # shared-expert gate/up rows per program
 W2_BN_FEW = 32          # output rows per w2 program (= one combine tile) for up to W2_FEW_ROWS rows
 W2_BN = 64              # ... and above
@@ -233,9 +236,10 @@ def _router_kernel(
 def _w13_kernel(
     x_ptr, xq_ptr, xs_ptr, w13_ptr, w13_scale_ptr, shared_gate_ptr, shared_up_ptr,
     slot_expert_ptr, slot_count_ptr, slot_routes_ptr, item_slot_ptr, item_chunk_ptr, num_items_ptr, a_ptr,
-    shared_a_ptr, T,
+    a_scale_ptr, shared_a_ptr, T,
     MAX_T: tl.constexpr, TM: tl.constexpr, H: tl.constexpr, I: tl.constexpr, K_TOP: tl.constexpr,
     BN: tl.constexpr, BK: tl.constexpr, SBN: tl.constexpr, NT_SHARED: tl.constexpr, USE_PDL: tl.constexpr,
+    PREQUANT: tl.constexpr,
 ):
     pid = tl.program_id(0)
     if USE_PDL:
@@ -298,7 +302,14 @@ def _w13_kernel(
             g = acc_g.to(tl.bfloat16).to(tl.float32)
             u = acc_u.to(tl.bfloat16).to(tl.float32)
             act = (g / (1.0 + tl.exp(-g)) * u).to(tl.bfloat16)
-            tl.store(a_ptr + route[:, None] * I + offs_n[None, :], act, mask=rmask[:, None])
+            if PREQUANT:
+                act_f = act.to(tl.float32)
+                a_scale = tl.maximum(tl.max(tl.abs(act_f), 1), 1e-10) / 448.0
+                aq = tl.clamp(act_f / a_scale[:, None], -448.0, 448.0).to(tl.float8e4nv)
+                tl.store(a_ptr + route[:, None] * I + offs_n[None, :], aq, mask=rmask[:, None])
+                tl.store(a_scale_ptr + route * (I // BK) + n, a_scale, mask=rmask)
+            else:
+                tl.store(a_ptr + route[:, None] * I + offs_n[None, :], act, mask=rmask[:, None])
 
 
 @triton.jit
@@ -330,12 +341,12 @@ def _combine_tokens(c, partial_ptr, shared_out_ptr, out_ptr, offs_n, T, H: tl.co
 
 @triton.jit
 def _w2_kernel(
-    a_ptr, shared_a_ptr, w2_ptr, w2_scale_ptr, shared_down_ptr, logits_ptr, topk_w_ptr,
+    a_ptr, a_scale_ptr, shared_a_ptr, w2_ptr, w2_scale_ptr, shared_down_ptr, logits_ptr, topk_w_ptr,
     slot_expert_ptr, slot_count_ptr, slot_routes_ptr, item_slot_ptr, item_chunk_ptr, num_items_ptr, partial_ptr,
     shared_out_ptr, out_ptr, counter_ptr, T,
     MAX_T: tl.constexpr, TM: tl.constexpr, H: tl.constexpr, I: tl.constexpr, E: tl.constexpr,
     K_TOP: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, LOGW: tl.constexpr, CT: tl.constexpr,
-    USE_PDL: tl.constexpr,
+    USE_PDL: tl.constexpr, PREQUANT: tl.constexpr,
 ):
     pid = tl.program_id(0)
     NT: tl.constexpr = H // BN
@@ -376,8 +387,17 @@ def _w2_kernel(
             # Own names: values defined in both branches of this if must agree in shape (TM vs MAX_T rows).
             route_acc = tl.zeros((TM, BN), dtype=tl.float32)
             for kb in range(0, I // BK):
-                route_a = tl.load(a_ptrs + kb * BK, mask=rmask[:, None], other=0.0)
-                route_acc += _quant_dot(route_a, tl.load(w_ptrs + kb * BK), tl.load(s_ptr + kb))
+                if PREQUANT:
+                    route_a = tl.load(a_ptrs + kb * BK, mask=rmask[:, None], other=0.0)
+                    route_as = tl.load(a_scale_ptr + route * (I // BK) + kb, mask=rmask, other=0.0)
+                    route_acc += (
+                        tl.dot(route_a, tl.load(w_ptrs + kb * BK))
+                        * route_as[:, None]
+                        * tl.load(s_ptr + kb)
+                    )
+                else:
+                    route_a = tl.load(a_ptrs + kb * BK, mask=rmask[:, None], other=0.0)
+                    route_acc += _quant_dot(route_a, tl.load(w_ptrs + kb * BK), tl.load(s_ptr + kb))
             if USE_PDL:
                 tl.extra.cuda.gdc_launch_dependents()
             weight = tl.load(topk_w_ptr + route, mask=rmask, other=0.0)
@@ -458,14 +478,19 @@ def moe_decode(
     routes = max_t * TOPK
     max_live = min(rows * TOPK, EXPERTS)
     max_items = max_work_items(rows)
+    prequant = rows >= W13_PREQUANT_MIN_ROWS
+    w13_bn = W13_PREQUANT_BN if prequant else W13_BN
+    w13_stages = W13_PREQUANT_STAGES if prequant else W13_STAGES
     w2_bn = W2_BN_FEW if rows <= W2_FEW_ROWS else W2_BN
     router_tiles = ROUTER_TILES
     if router_tiles < HIDDEN // GROUP:
         raise ValueError("moe_decode: the router grid must cover every 128-column group of x for its quantization")
     if HIDDEN != ROUTER_KSPLIT * ROUTER_BK:
         raise ValueError("moe_decode: each router program takes exactly one ROUTER_BK-wide K slice")
-    if GROUP % W13_BN or GROUP % w2_bn:
+    if GROUP % w13_bn or GROUP % w2_bn:
         raise ValueError("moe_decode: an expert tile must sit inside one 128-row weight-scale block")
+    if prequant and w13_bn != GROUP:
+        raise ValueError("moe_decode: fused FP8 epilogue requires W13 BN == GROUP")
     logw = router_tiles * ROUTER_BN
     f32, i32 = torch.float32, torch.int32
     router_partial = torch.empty((ROUTER_KSPLIT, max_t, logw), dtype=f32, device=device)
@@ -481,7 +506,10 @@ def moe_decode(
     item_chunk = torch.empty((max_items,), dtype=i32, device=device)
     num_items = torch.empty((1,), dtype=i32, device=device)
     scratch = torch.empty((2 * EXPERTS,), dtype=i32, device=device)
-    act = torch.empty((routes, INTER), dtype=bf16, device=device)
+    act = torch.empty((routes, INTER), dtype=fp8 if prequant else bf16, device=device)
+    act_scale = (
+        torch.empty((routes, INTER // GROUP), dtype=f32, device=device) if prequant else xs
+    )
     shared_act = torch.empty((max_t, INTER), dtype=bf16, device=device)
     partial = torch.empty((routes, HIDDEN), dtype=bf16, device=device)
     shared_out = torch.empty((max_t, HIDDEN), dtype=bf16, device=device)
@@ -497,18 +525,19 @@ def moe_decode(
         num_warps=ROUTER_WARPS, num_stages=3, **extra,
     )
     nt_shared = INTER // SHARED_BN
-    cast(Any, _w13_kernel)[(nt_shared + max_items * (INTER // W13_BN),)](
+    cast(Any, _w13_kernel)[(nt_shared + max_items * (INTER // w13_bn),)](
         hidden, xq, xs, w13, w13_scale, sh_gate_w, sh_up_w,
-        slot_expert, slot_count, slot_routes, item_slot, item_chunk, num_items, act, shared_act, rows,
-        MAX_T=max_t, TM=EXPERT_TILE_ROWS, H=HIDDEN, I=INTER, K_TOP=TOPK, BN=W13_BN, BK=GROUP, SBN=SHARED_BN,
-        NT_SHARED=nt_shared, USE_PDL=pdl, num_warps=W13_WARPS, num_stages=W13_STAGES, **extra,
+        slot_expert, slot_count, slot_routes, item_slot, item_chunk, num_items, act, act_scale, shared_act, rows,
+        MAX_T=max_t, TM=EXPERT_TILE_ROWS, H=HIDDEN, I=INTER, K_TOP=TOPK, BN=w13_bn, BK=GROUP, SBN=SHARED_BN,
+        NT_SHARED=nt_shared, USE_PDL=pdl, PREQUANT=prequant, num_warps=W13_WARPS, num_stages=w13_stages, **extra,
     )
     cast(Any, _w2_kernel)[((max_items + 1) * (HIDDEN // w2_bn),)](
-        act, shared_act, w2, w2_scale, sh_down_w, logits, topk_w,
+        act, act_scale, shared_act, w2, w2_scale, sh_down_w, logits, topk_w,
         slot_expert, slot_count, slot_routes, item_slot, item_chunk, num_items, partial, shared_out, out,
         counters[1 + router_tiles:], rows,
         MAX_T=max_t, TM=EXPERT_TILE_ROWS, H=HIDDEN, I=INTER, E=EXPERTS, K_TOP=TOPK, BN=w2_bn, BK=GROUP, LOGW=logw,
-        CT=COMBINE_ROWS_BY_TILE[max_t], USE_PDL=pdl, num_warps=W2_WARPS, num_stages=W2_STAGES, **extra,
+        CT=COMBINE_ROWS_BY_TILE[max_t], USE_PDL=pdl, PREQUANT=prequant, num_warps=W2_WARPS, num_stages=W2_STAGES,
+        **extra,
     )
     return out
 

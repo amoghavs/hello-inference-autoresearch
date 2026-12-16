@@ -1,0 +1,20 @@
+{
+  "max_seq_len": 131072,
+  "max_batch_size": 16,
+  "prefill_chunk_size": 4096,
+  "gpu_memory_utilization": 0.90,
+  "cuda_graph_decode": "full",
+  "cuda_graph_decode_shapes": null,
+  "speculative_draft_tokens": 2,
+  "speculative_max_batch": 16,
+  "prefix_cache": true,
+  "env": {
+    "RESIN_QWEN4_PLE_CPU_OFFLOAD": "1",
+    "RESIN_QWEN4_MOE_DECODE": "fused",
+    "RESIN_QWEN4_GDN_FUSED": "1",
+    "RESIN_QWEN4_QSA_DECODE": "split",
+    "RESIN_QWEN4_DECODE_PDL": "1",
+    "RESIN_QWEN4_GDN_PDL": "1",
+    "RESIN_QWEN4_SPEC_MAX_BATCH": "16"
+  }
+}

@@ -35,6 +35,7 @@ from resin_models_cuda.qwen4.moe_decode import (
 )
 from resin_models_cuda.qwen4.packing import PackedRows
 from resin_models_cuda.qwen4.pdl import decode_pdl
+from resin_models_cuda.qwen4.ple_uva import ple_uva_lookup
 
 _LOG = logging.getLogger(__name__)
 
@@ -240,6 +241,8 @@ class Qwen4NGramEmbedding(nn.Module):
         if self.config.ngram_size != 3:
             raise ValueError("Qwen4 PLE supports ngram_size 3")
         rows = self.row_ids(current, previous, second)  # [B, T, heads]
+        if self.table.device.type == "cpu" and rows.is_cuda:
+            return ple_uva_lookup(self.table, self.row_scales, rows, self.rows_per_scale)
         values = self.table[rows].float()
         if self.rows_per_scale:
             values = values * self.row_scales[rows // self.rows_per_scale].unsqueeze(-1)
@@ -641,6 +644,15 @@ class Qwen4Attention(nn.Module):
             cache.index_rows[cache.index_key_rows(self.cache_layer, positions)] = index_key
         if getattr(attention, "dense_sdpa", False):
             output = attention.run_dense_sdpa(query, key, value, gate)
+        elif getattr(attention, "is_dense_qsa", False):
+            output = attention.run_gated(
+                self.cache_layer,
+                query,
+                gate,
+                None,
+                self.indexer.k_layernorm.weight,
+                config.rms_norm_eps,
+            )
         else:
             index_query = projected[..., : config.indexer_n_heads * index_dim].view(
                 batch, tokens, config.indexer_n_heads, index_dim
