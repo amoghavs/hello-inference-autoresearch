@@ -195,7 +195,9 @@ def test_negative_control_runner(tmp_path, test, plant, passed, why):
     home, base, commit = _repo(tmp_path)
     res = _negctl(tmp_path, home, base, commit, test, plant, f"n-{len(why)}-{passed}")
     assert res["passed"] is passed and why in res["why"]
-    assert Path(res["worktree"]).exists()  # the checkout is kept as evidence
+    wt = Path(res["worktree"])
+    assert not wt.exists()  # ephemeral negctl checkout and throwaway home are cleaned up
+    assert not (wt.parent / f"{wt.name}-home").exists()
 
 
 @needs_bwrap

@@ -4237,8 +4237,8 @@ class Orchestrator:
         except Exception as e:  # noqa: BLE001
             wt, v = None, {"verdict": "failed", "reason": f"no checkout of {req['commit'][:12]}: {e}"[:400]}
         if wt is not None:
-            switch = engine_settings(wt)
             try:
+                switch = engine_settings(wt)
                 res = None
                 saved_p = self.dir / "jobs" / req["request"] / "result.json"
                 if not self.dry and saved_p.is_file():
@@ -4327,6 +4327,9 @@ class Orchestrator:
                 raise
             except Exception as e:  # noqa: BLE001
                 v = {"verdict": "failed", "reason": f"{type(e).__name__}: {e}"[:500]}
+            finally:
+                with self._git_lock:
+                    agents.remove_worktree(wt)
         if v["verdict"] == "confirmed" or (req.get("lane") == "port" and v["verdict"] == "neutral"):
             v["review"] = self.review_candidate(req)  # only a change that would merge costs a review
         self.guard()
@@ -4389,46 +4392,50 @@ class Orchestrator:
                             "touches_kv_or_graphs": verdict["touches_kv_or_graphs"] or bool(hits)}
         with self._git_lock:
             wt, _ = agents.worktree(self.rid, name, req["commit"], sparse=self.sparse)
-        cwd = self.dir / "agents" / name / "cwd"  # empty: no CLAUDE.md, no .claude/ from the candidate
-        cwd.mkdir(parents=True, exist_ok=True)
-        cut = len(text) > review.DIFF_LIMIT
-        brief = agents.render("review", {
-            "RID": self.rid, "WT": str(wt), "BASE": base[:12], "COMMIT": req["commit"][:12], "NFILES": len(files),
-            "TRUNCATED": "; truncated here, read the rest in the checkout" if cut else "",
-            "DIFF": text[:review.DIFF_LIMIT], "RUBRIC": review.RUBRIC.read_text()}, common=False)
-        for attempt in range(2):
-            rname = name if attempt == 0 else f"{name}-retry{attempt}"
-            rcwd = cwd if attempt == 0 else (self.dir / "agents" / rname / "cwd")
-            rcwd.mkdir(parents=True, exist_ok=True)
-            rec = agents.start(self.rid, rname, "review", brief, rcwd, mock=self.mock_agents,
-                               budget_usd=self.spec.lanes.max_agent_usd, extra={"diff": text[:20_000]},
-                               model=self.spec.lanes.agent_model, read_only=True, add_dir=wt,
-                               model_socket=None if agents.active_backend() == "agy" else self.proxy_socket(rname))
-            self.rec("agents", "agent_start", **rec, branch=None, base_commit=base, lever=None, reviews=req["request"],
-                     round=getattr(self, "round_no", 0))
-            t0, limit = time.time(), (5 * 60 if self.mock_agents else 45 * 60)
-            try:
-                while agents.alive(rec["pid"]) and time.time() - t0 < limit:
-                    self.check()
-                    time.sleep(self.poll)
-            finally:
-                if agents.alive(rec["pid"]):
-                    agents.stop(rec["pid"])
-            out = agents.outcome(self.rid, rname)
-            self.rec("agents", "agent_done", agent=rname, lane="review", **out)
-            err_txt = str(out.get("result") or "")
-            stderr_p = self.dir / "agents" / rname / "stderr.log"
-            if not err_txt and stderr_p.is_file():
-                err_txt = stderr_p.read_text(errors="replace")[-500:]
-            wait_s = self._quota_reset_seconds(err_txt) if out.get("subtype") == "error" else None
-            if wait_s is not None and attempt == 0:
-                self._sleep_quota_backoff(wait_s, f"review {rname}")
-                continue
-            verdict = review.parse(agents.result_text(self.rid, rname))
-            return {"reviewer": rname, "base": base, "files": len(files), "kv_graph_hits": hits,
-                    "cost_usd": out.get("cost_usd"), **verdict,
-                    "touches_kv_or_graphs": verdict["touches_kv_or_graphs"] or bool(hits)}
-        return {"reviewer": name, **review.failed("review failed after quota retry")}
+        try:
+            cwd = self.dir / "agents" / name / "cwd"  # empty: no CLAUDE.md, no .claude/ from the candidate
+            cwd.mkdir(parents=True, exist_ok=True)
+            cut = len(text) > review.DIFF_LIMIT
+            brief = agents.render("review", {
+                "RID": self.rid, "WT": str(wt), "BASE": base[:12], "COMMIT": req["commit"][:12], "NFILES": len(files),
+                "TRUNCATED": "; truncated here, read the rest in the checkout" if cut else "",
+                "DIFF": text[:review.DIFF_LIMIT], "RUBRIC": review.RUBRIC.read_text()}, common=False)
+            for attempt in range(2):
+                rname = name if attempt == 0 else f"{name}-retry{attempt}"
+                rcwd = cwd if attempt == 0 else (self.dir / "agents" / rname / "cwd")
+                rcwd.mkdir(parents=True, exist_ok=True)
+                rec = agents.start(self.rid, rname, "review", brief, rcwd, mock=self.mock_agents,
+                                   budget_usd=self.spec.lanes.max_agent_usd, extra={"diff": text[:20_000]},
+                                   model=self.spec.lanes.agent_model, read_only=True, add_dir=wt,
+                                   model_socket=None if agents.active_backend() == "agy" else self.proxy_socket(rname))
+                self.rec("agents", "agent_start", **rec, branch=None, base_commit=base, lever=None, reviews=req["request"],
+                         round=getattr(self, "round_no", 0))
+                t0, limit = time.time(), (5 * 60 if self.mock_agents else 45 * 60)
+                try:
+                    while agents.alive(rec["pid"]) and time.time() - t0 < limit:
+                        self.check()
+                        time.sleep(self.poll)
+                finally:
+                    if agents.alive(rec["pid"]):
+                        agents.stop(rec["pid"])
+                out = agents.outcome(self.rid, rname)
+                self.rec("agents", "agent_done", agent=rname, lane="review", **out)
+                err_txt = str(out.get("result") or "")
+                stderr_p = self.dir / "agents" / rname / "stderr.log"
+                if not err_txt and stderr_p.is_file():
+                    err_txt = stderr_p.read_text(errors="replace")[-500:]
+                wait_s = self._quota_reset_seconds(err_txt) if out.get("subtype") == "error" else None
+                if wait_s is not None and attempt == 0:
+                    self._sleep_quota_backoff(wait_s, f"review {rname}")
+                    continue
+                verdict = review.parse(agents.result_text(self.rid, rname))
+                return {"reviewer": rname, "base": base, "files": len(files), "kv_graph_hits": hits,
+                        "cost_usd": out.get("cost_usd"), **verdict,
+                        "touches_kv_or_graphs": verdict["touches_kv_or_graphs"] or bool(hits)}
+            return {"reviewer": name, **review.failed("review failed after quota retry")}
+        finally:
+            with self._git_lock:
+                agents.remove_worktree(wt)
 
     def run_negctl(self, req: dict) -> dict:
         """A negative control on the candidate's commit, sandboxed: the test passes as committed and fails with the
