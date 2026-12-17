@@ -35,6 +35,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -324,41 +325,47 @@ def run_negative_control(rid: str, request: str, commit: str, test: str, plant: 
     """Run `test` sandboxed on a fresh checkout of `commit`: it must pass as committed, and fail once `plant` (a patch
     file in the tree) is applied. The plant must change non-test code that the change itself changes (`code_files`)
     and no test file; otherwise the control demonstrates nothing and fails. A test that only skips fails too.
-    The checkout is kept as evidence."""
+    The ephemeral worktree and throwaway home directory are removed once the check finishes (git refs/commits stay)."""
     from arc import agents
     out: dict = {"commit": commit, "test": test, "plant": plant, "passed": False}
     wt, _ = agents.worktree(rid, f"negctl-{request}", commit, sparse=sparse)
     out["worktree"] = str(wt)
-    pf = (wt / plant).resolve()
-    if wt.resolve() not in pf.parents or not pf.is_file():
-        out["why"] = f"{plant}: no such patch file in the change"
-        return out
-    touched = patch_paths(pf.read_text(errors="replace"))
-    code = {f for f in code_files if not is_test_path(f)}
-    if not touched & code or any(is_test_path(t) for t in touched):
-        out["why"] = (f"the planted patch must change non-test code of this change ({sorted(code)[:6]}) and no test "
-                      f"file; it touches {sorted(touched)[:6]}")
-        return out
     home = wt.parent / f"{wt.name}-home"
-    home.mkdir(exist_ok=True)
-    out["clean"] = _sandboxed_pytest(wt, home, test, timeout_s)
-    if out["clean"].get("error"):
-        out["why"] = out["clean"]["error"]
+    try:
+        pf = (wt / plant).resolve()
+        if wt.resolve() not in pf.parents or not pf.is_file():
+            out["why"] = f"{plant}: no such patch file in the change"
+            return out
+        touched = patch_paths(pf.read_text(errors="replace"))
+        code = {f for f in code_files if not is_test_path(f)}
+        if not touched & code or any(is_test_path(t) for t in touched):
+            out["why"] = (f"the planted patch must change non-test code of this change ({sorted(code)[:6]}) and no test "
+                          f"file; it touches {sorted(touched)[:6]}")
+            return out
+        home.mkdir(exist_ok=True)
+        out["clean"] = _sandboxed_pytest(wt, home, test, timeout_s)
+        if out["clean"].get("error"):
+            out["why"] = out["clean"]["error"]
+            return out
+        ap = subprocess.run(["git", "apply", str(pf)], cwd=wt, capture_output=True, text=True)
+        if ap.returncode != 0:
+            out["why"] = f"the planted patch does not apply: {ap.stderr.strip()[:300]}"
+            return out
+        out["planted"] = _sandboxed_pytest(wt, home, test, timeout_s)
+        c, p = out["clean"], out["planted"]
+        if c["rc"] != 0 or c["skipped_only"]:
+            out["why"] = "the test does not pass on the candidate as committed" + (" (it only skipped)"
+                                                                                  if c["skipped_only"] else "")
+        elif p.get("error") or p["rc"] == 0:
+            out["why"] = p.get("error") or "the test still passes with the bug planted: it would not catch the bug"
+        else:
+            out.update(passed=True, why="passes on the candidate, fails with the bug planted (sandboxed)")
         return out
-    ap = subprocess.run(["git", "apply", str(pf)], cwd=wt, capture_output=True, text=True)
-    if ap.returncode != 0:
-        out["why"] = f"the planted patch does not apply: {ap.stderr.strip()[:300]}"
-        return out
-    out["planted"] = _sandboxed_pytest(wt, home, test, timeout_s)
-    c, p = out["clean"], out["planted"]
-    if c["rc"] != 0 or c["skipped_only"]:
-        out["why"] = "the test does not pass on the candidate as committed" + (" (it only skipped)"
-                                                                              if c["skipped_only"] else "")
-    elif p.get("error") or p["rc"] == 0:
-        out["why"] = p.get("error") or "the test still passes with the bug planted: it would not catch the bug"
-    else:
-        out.update(passed=True, why="passes on the candidate, fails with the bug planted (sandboxed)")
-    return out
+    finally:
+        try:
+            agents.remove_worktree(wt)
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
 
 
 def _sandboxed_pytest(wt: Path, home: Path, test: str, timeout_s: int) -> dict:

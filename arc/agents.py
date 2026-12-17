@@ -234,8 +234,8 @@ def agy_argv(brief: str, *, read_only: bool = False, add_dir: Path | None = None
     return argv
 
 
-def _git(*args: str, cwd: Path | str = ROOT, check: bool = True) -> str:
-    p = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True)
+def _git(*args: str, cwd: Path | str | None = None, check: bool = True) -> str:
+    p = subprocess.run(["git", *args], cwd=str(ROOT if cwd is None else cwd), capture_output=True, text=True)
     if check and p.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {p.stderr.strip()[:400]}")
     return p.stdout.strip()
@@ -283,6 +283,35 @@ def worktree(rid: str, name: str, base: str, sparse: bool = False) -> tuple[Path
         _sparse(path)
         _git("checkout", branch, cwd=path)
     return path, branch
+
+
+def remove_worktree(path: Path) -> None:
+    """Remove an ephemeral git worktree checkout from disk and git's worktree list.
+
+    Tolerates already-removed paths and cleans up any residual directory without deleting
+    any Git branch or commit. Never removes the main repository checkout (`ROOT`).
+    """
+    p = Path(path)
+    try:
+        if p.resolve() == ROOT.resolve():
+            raise ValueError(f"refusing to remove main repository checkout: {p}")
+    except OSError:
+        pass
+    res = subprocess.run(
+        ["git", "worktree", "remove", "--force", str(p)],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+    )
+    if p.exists():
+        shutil.rmtree(p, ignore_errors=True)
+    if res.returncode != 0:
+        subprocess.run(
+            ["git", "worktree", "prune"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+        )
 
 
 def lane_clone(rid: str, name: str, base: str, sparse: bool = False) -> tuple[Path, str]:
