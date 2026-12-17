@@ -3164,30 +3164,68 @@ class Orchestrator:
         def cost(_prev, cfg, dur):  # every point is its own engine job: each pays an engine start (prev None)
             return config_search.point_seconds(knobs, None, cfg, dur, len(conc), s["restart_s"]) / 3600 * self.price_h
 
-        def measure(cfg, dur, rep):
-            conf, env = config_search.overrides(knobs, cfg)
-            n[0] += 1
-            res = self.job("resin", {"oracle_file": None, "conc": conc, "duration_s": int(dur), "resin_src": str(integ),
-                                     "diagnostic": False, "profile": False, "skip_accuracy": True,
-                                     "engine_config": conf, "engine_env": env, "job_suffix": f"tune-{key}",
-                                     "layout": steering.deployed_plan(self.rid),  # the run's own, as engine_job's
-                                     "search": {"rep": rep, "restart_s": s["restart_s"]}}, f"tune-{key}-{n[0]}")
-            if res.get("error"):
-                return {"error": str(res["error"])[:300]}
-            rel = failures.reliability(res)
-            bad = [p for p in res.get("points") or [] if p.get("valid") is False]
-            if not rel["pass"] or bad:  # a setting that crashes the engine or fails its requests is no gain
-                why = rel["reason"] if not rel["pass"] else f"c{bad[0].get('conc')}: {bad[0].get('invalid_reason') or 'not a valid measurement'}"
-                return {"error": why[:300]}
-            score, ttft = config_search.score_points(res.get("points") or [])
-            mins = res.get("sim_minutes") if self.dry else res.get("minutes")
-            return {"score": score, "ttft": ttft, "cost_usd": float(mins) / 60 * self.price_h if mins else None}
+        session_fn = None
+        if not self.dry:
+            mod_name = _custom_job_module()
+            if mod_name:
+                import importlib
+                plugin = importlib.import_module(mod_name)
+                session_fn = getattr(plugin, "tune_session", None)
+        session_params = {
+            "key": key,
+            "conc": conc,
+            "job_suffix": f"tune-{key}",
+            "layout": steering.deployed_plan(self.rid),
+            "run_dir": str(self.dir / "jobs" / f"tune-{key}-session"),
+            "restart_s": s["restart_s"],
+            "budget_usd": budget,
+            "incumbent": inc,
+        }
 
-        self.rec("phases", "phase_running", phase=self.current, summary=(
-            f"config search ({key}): {len(knobs)} settings, up to ${budget:.2f}; refused: "
-            + (", ".join(r["knob"] for r in refused) or "none")))
-        out = config_search.Search(knobs, inc, measure, cost, budget, s,
-                                   log=lambda p: self.rec("tune", "config_point", key=key, **p)).run()
+        with contextlib.ExitStack() as stack:
+            active_session: list = [None]
+
+            def measure(cfg, dur, rep):
+                conf, env = config_search.overrides(knobs, cfg)
+                n[0] += 1
+                if session_fn is not None:
+                    self.check()
+                    if active_session[0] is None:
+                        self.wait_while_held("resin", f"tune-{key}")
+                        try:
+                            stack.enter_context(low_priority_lease(
+                                self.spec.hardware.count, f"run-{self.rid}-tune-{key}", on_wait=self.waiting,
+                                place=self.rid, should_stop=self.stop_requested,
+                                promoted=self.lane_priority, priority=self.run_class()))
+                        except InterruptedError as e:
+                            raise Halt("stopped", str(e)) from e
+                        active_session[0] = stack.enter_context(
+                            session_fn(self.rid, self.spec.model_dump(), integ, session_params))
+                    sess = active_session[0]
+                    res = (sess.measure(conf, env, conc, int(dur), rep) if hasattr(sess, "measure")
+                           else sess(conf, env, conc, int(dur), rep))
+                else:
+                    res = self.job("resin", {"oracle_file": None, "conc": conc, "duration_s": int(dur), "resin_src": str(integ),
+                                             "diagnostic": False, "profile": False, "skip_accuracy": True,
+                                             "engine_config": conf, "engine_env": env, "job_suffix": f"tune-{key}",
+                                             "layout": steering.deployed_plan(self.rid),  # the run's own, as engine_job's
+                                             "search": {"rep": rep, "restart_s": s["restart_s"]}}, f"tune-{key}-{n[0]}")
+                if res.get("error"):
+                    return {"error": str(res["error"])[:300]}
+                rel = failures.reliability(res)
+                bad = [p for p in res.get("points") or [] if p.get("valid") is False]
+                if not rel["pass"] or bad:  # a setting that crashes the engine or fails its requests is no gain
+                    why = rel["reason"] if not rel["pass"] else f"c{bad[0].get('conc')}: {bad[0].get('invalid_reason') or 'not a valid measurement'}"
+                    return {"error": why[:300]}
+                score, ttft = config_search.score_points(res.get("points") or [])
+                mins = res.get("sim_minutes") if self.dry else res.get("minutes")
+                return {"score": score, "ttft": ttft, "cost_usd": float(mins) / 60 * self.price_h if mins else None}
+
+            self.rec("phases", "phase_running", phase=self.current, summary=(
+                f"config search ({key}): {len(knobs)} settings, up to ${budget:.2f}; refused: "
+                + (", ".join(r["knob"] for r in refused) or "none")))
+            out = config_search.Search(knobs, inc, measure, cost, budget, s,
+                                       log=lambda p: self.rec("tune", "config_point", key=key, **p)).run()
         adopted = None
         for tag, pick in ((f"tuned-{key}", out["winner"]), (f"tuned-{key}-speed-only", out["speed_only"])):
             if pick and adopted is None:

@@ -369,10 +369,15 @@ def run_negative_control(rid: str, request: str, commit: str, test: str, plant: 
 
 
 def _sandboxed_pytest(wt: Path, home: Path, test: str, timeout_s: int) -> dict:
+    from arc import sandbox
     argv = sandbox_argv(wt, home, [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", test])
     if argv is None:
         return {"rc": None, "error": "no sandbox (bubblewrap) on this host: the author's test is not run unsandboxed"}
-    p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s)
+    kw: dict = {"capture_output": True, "text": True, "timeout": timeout_s}
+    if sandbox._worktree_sandbox_mode():
+        kw["cwd"] = str(wt)
+        kw["env"] = {**os.environ, "HOME": str(home), "ARC_HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1"}
+    p = subprocess.run(argv, **kw)
     tail = (p.stdout + p.stderr).strip().splitlines()[-3:]
     last = tail[-1] if tail else ""
     return {"rc": p.returncode, "tail": tail, "skipped_only": "skipped" in last and "passed" not in last}
