@@ -5525,11 +5525,15 @@ class Orchestrator:
         self.guard()
         # write-ahead: a round's merges are on record before they exist, so a halt or a crash before its gate can
         # always be undone (abort_integration now, recover_integration on resume): no merge stays ungated
-        self.rec("loop", "integration_started", round=self.round_no, base=agents.head(integ),
+        base_head = agents.head(integ)
+        self.rec("loop", "integration_started", round=self.round_no, base=base_head,
                  levers=[v["lever"] for v in confirmed])
         for v in confirmed:
+            pre_head = agents.head(integ)
             m = agents.merge(integ, v["commit"])  # the gated, reviewed commit, not whatever the branch holds now
             if m["ok"]:
+                if m["commit"] == pre_head:  # already an ancestor (no-op merge): never record or revert pre_head
+                    continue
                 merged.append(v["lever"])
                 merges.append(m["commit"])
                 self.rec("loop", "integration_merge", round=self.round_no, lever=v["lever"], commit=m["commit"])
@@ -5550,6 +5554,7 @@ class Orchestrator:
                 and len(merged) == 1
                 and len(confirmed) == 1
                 and confirmed[0].get("request")
+                and self._is_ancestor(base_head, confirmed[0].get("commit"))
             ):
                 gate_p = self.dir / "jobs" / str(confirmed[0]["request"]) / "result.json"
                 if gate_p.is_file():
