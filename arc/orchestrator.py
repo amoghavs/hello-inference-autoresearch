@@ -1899,7 +1899,7 @@ class Orchestrator:
         done = [r for r in self.read("reference") if r.get("kind") == "reference_engine"]
         if done:
             return done[-1]
-        if self.spec.reference != "vllm":
+        if self.spec.reference != "vllm" and not (self.spec.reference == "calibration" and _custom_job_module()):
             raise Refused(f"reference engine {self.spec.reference!r} is not implemented in the launcher (vLLM is)")
         if self.dry:
             sel = {"image": reference_engine.PINNED, "source": "the launcher's pinned release (dry run: not checked)",

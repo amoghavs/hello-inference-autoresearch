@@ -715,7 +715,7 @@ class RunSpec(BaseModel):
     builds_on: BuildsOn | None = None
     workload: Workload = Field(default_factory=Workload)
     goal: Goal = Field(default_factory=Goal)
-    reference: Literal["vllm", "sglang"] = "vllm"
+    reference: Literal["vllm", "sglang", "calibration"] = "vllm"
     fidelity: Fidelity = Field(default_factory=Fidelity)
     kernel_loop: KernelLoop = Field(default_factory=KernelLoop)
     overhead_loop: OverheadLoop = Field(default_factory=OverheadLoop)  # stage v3: host and launch overheads
