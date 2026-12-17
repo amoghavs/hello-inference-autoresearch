@@ -189,7 +189,8 @@ def loads(m: dict) -> dict:
     for u in sorted(set(want) | set(best) | set(ref) | set(pub)):
         o, v = best.get(u), ref.get(u)
         published = sorted(pub.get(u) or [], key=lambda x: -x["tok_s_per_gpu"])
-        reference = ({"kind": "measured", "engine": "vllm", **v} if v else pick_published(published, m.get("gpus")))
+        ref_engine = (m.get("reference") or "vllm")
+        reference = ({"kind": "measured", "engine": ref_engine, **v} if v else pick_published(published, m.get("gpus")))
         ratio = round(o["tok_s_per_gpu"] / reference["tok_s_per_gpu"], 3) if o and reference else None
         rows.append({"users": u, "ours": o, "vllm": v, "reference": reference, "published": published, "ratio": ratio,
                      "ok": None if ratio is None else ratio >= 1.0, "in_sweep": u in want,
