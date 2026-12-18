@@ -32,6 +32,7 @@ cross it. Dry runs (spec.dry_run) run every phase through arc.mocks and arc/mock
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime
 import fcntl
 import hashlib
 import json
@@ -200,7 +201,9 @@ class Orchestrator:
         self.spec = steering.effective_spec(rid, RunSpec.model_validate_json((self.dir / "spec.json").read_text()))
         self.dry = self.spec.dry_run
         created = [r for r in ledger.read(rid, "control") if r.get("kind") == "run_created"]
-        self.created = created[0]["created"] if created else time.time()
+        # A hand-built run may predate launcher creation records. Do not give it a new
+        # timeline on every restart. Persist the recovered epoch after the anchor check.
+        self.created = created[0]["created"] if created else self._first_record_time()
         self.price_h = self.spec.usd_per_hour()
         mode = self.spec.lanes.agents
         self.mock_agents = (mode == "mock") or (mode == "auto" and self.dry)
@@ -234,6 +237,19 @@ class Orchestrator:
         self.kloop = kernel_loop.KernelLoop(self)  # kernel tasks the stack writes by itself; off unless the spec says so
         self.oloop = overhead_loop.OverheadLoop(self)  # stage v3: overhead sites as levers; off unless the spec says so
         self.decider = Decider(self)  # what to try and what to skip; off unless the spec says so
+
+    def _first_record_time(self) -> float:
+        epochs = []
+        for stream, check in ledger.verify(self.rid).items():
+            if not check["ok"]:
+                continue  # run() will fail its integrity check before writing anything
+            for row in self.read(stream):
+                try:
+                    epochs.append(datetime.fromisoformat(row["t"]).timestamp())
+                except (KeyError, TypeError, ValueError):
+                    continue
+                break
+        return min(epochs, default=time.time())
 
     def proxy_socket(self, agent: str) -> Path:
         """The agent's own model-API proxy (started on first use), so its requests are charged to it and capped; a dry
@@ -503,9 +519,10 @@ class Orchestrator:
             self.log(f"spend alert ({a['level']}): {a['summary']}")
 
     def check(self, need_usd: float = 0.0) -> None:
-        self.steer.checkpoint()  # the owner's steering applies here, and a pause holds here (arc/steering.py)
+        if threading.current_thread() is threading.main_thread():
+            self.steer.checkpoint()
+            self.serve_rollbacks()
         self.alert_spend()
-        self.serve_rollbacks()  # an operator's rollback by id (python -m arc.release rollback) wins over anything
         if self.stop_requested():
             raise Halt("stopped", "stop requested from the launcher")
         if self.elapsed_h() >= (tl := self.timeline_h()):
@@ -1301,8 +1318,11 @@ class Orchestrator:
             topics=["regime"] + sorted({r["phase"] for r in gaps})))
 
     def kb_from_gate(self, req: dict, v: dict, sha: str) -> None:
-        """A lever_result finding for a measured gate verdict (failed gates measured nothing and are skipped)."""
-        if v.get("verdict") not in ("confirmed", "rejected", "neutral"):
+        """Keep blocked/ambiguous losses local; a review repair must not supersede its confirmed parent."""
+        from arc.meta_learner import speed_regression
+        if v.get("verdict") not in ("confirmed", "neutral") and not speed_regression(v):
+            return
+        if req.get("review_fix") or v.get("review_fix") or self.lever_states().get(req["lever"], {}).get("review_fix"):
             return
         perf = v.get("perf") or {}
         sc = {k: v2 for k, v2 in self.kb_scope().items() if v2}
@@ -2265,10 +2285,17 @@ class Orchestrator:
         if res.get("error"):
             raise RuntimeError(res["error"])
         res["engine_commit"] = commit  # what the release phase releases when no lever merges (arc/release.py)
+        ref = self.result("reference") or {}
+        broken = broken_output(res, ref)
+        if broken:
+            transport = any(int(e.get("errors") or 0) > 0 for e in [res.get("accuracy") or {}, *(res.get("evals") or [])])
+            res["accuracy"] = {**(res.get("accuracy") or {}), "valid": False, "acc": None, "broken": broken,
+                               "error": "transport_errors" if transport else "broken_output"}
+            self.rec("decisions", "decision", summary="Template accuracy invalid: " + "; ".join(broken))
         self.record_points(res, role="ours", round_no=0, tag="engine")
         fid = res.get("fidelity") or {}
         acc = res.get("accuracy") or {}
-        ref_acc = ((self.result("reference") or {}).get("accuracy") or {}).get("acc")
+        ref_acc = (ref.get("accuracy") or {}).get("acc")
         band = band_of(self.result("reference"))
         far = None
         if band and fid.get("by_class"):
@@ -2289,8 +2316,9 @@ class Orchestrator:
                 f"The template engine's {self.spec.fidelity.accuracy_eval} score {acc['acc']} is more than {100 * tol:g} "
                 f"points below the reference's {ref_acc}. The gate judges every candidate against the reference, so none "
                 f"passes until a lever closes this gap; the gap is open and reported."))
+        score = f"invalid ({acc['error']})" if broken else acc.get("acc")
         return res, (f"{res.get('runner')} ready in {res.get('ready_s')} s; KL k3 {fid.get('kl_k3_mean')}, "
-                     f"top-1 {fid.get('top1_agree')}; accuracy {acc.get('acc')} vs reference {ref_acc}")
+                     f"top-1 {fid.get('top1_agree')}; accuracy {score} vs reference {ref_acc}")
 
     def inherited_port(self) -> dict | None:
         """A re-run (spec.origin) of a run whose port passed its gate: the parent's latest passing port verdict and its
@@ -2672,6 +2700,11 @@ class Orchestrator:
                          + (f", shapes {j['shapes']}" if j.get("shapes") else "")
                          + (f", windows {j['windows']}" if j.get("windows") else ""))
         res = self.job("profile", params, j["tag"])
+        # Workers return scenario metadata, not ledger writes. Only this process advances the profile anchor.
+        for scenario in res.get("scenario_records") or []:
+            self.rec("profile", "profile_scenario", tag=j["tag"], scenario=scenario["scenario"],
+                     app_id=res.get("app_id"), file=scenario["file"],
+                     error=scenario.get("error"), measured=scenario.get("measured"))
         recs = [r for r in (res.get("records") or []) if r not in ("job_result.json", "tool_outputs.json")]
         kernels = self.dir / "profile" / j["tag"] / "kernels.json"
         if not recs and (j.get("tool") or "").startswith("ncu") and kernels.exists():
@@ -3056,7 +3089,7 @@ class Orchestrator:
         neither, a real run stops with a message. An empty config is never used in silence: its floors would be 0."""
         rec = (self.result("feasibility") or {}).get("config")
         if rec:  # a checkpoint Hugging Face can't give anonymously (checkpoint_config)
-            return feasibility._text(rec)
+            return accounting._cfg(rec)
         fx = mocks.config_fixture(self.spec.model) if self.dry else None
         saved, err = self.dir / "artifacts" / "model_config.json", None
         for wait in (0,) if self.dry else CONFIG_RETRY_S:
@@ -3066,7 +3099,7 @@ class Orchestrator:
             except Exception as e:  # noqa: BLE001 - network, rate limit (429), a missing file: all end the same way below
                 err = e
                 continue
-            text = feasibility._text(cfg)
+            text = accounting._cfg(cfg)
             if text:
                 saved.parent.mkdir(parents=True, exist_ok=True)
                 saved.write_text(json.dumps(text))
@@ -3075,7 +3108,7 @@ class Orchestrator:
         if saved.is_file():
             return json.loads(saved.read_text())
         if fx:
-            return feasibility._text(fx[0])
+            return accounting._cfg(fx[0])
         if self.dry:
             return {}
         raise RuntimeError(f"could not read the config of {self.spec.model} from Hugging Face "
@@ -3161,7 +3194,7 @@ class Orchestrator:
         # what the engine runs now: the settings its last accepted measurement recorded (the model's preset fills the
         # ones arc_engine.json does not set), then arc_engine.json
         ran, own = self.baseline().get("engine_config") or {}, json.loads(f.read_text()) if f.is_file() else {}
-        inc = config_search.incumbent(knobs, {**ran, **own, "env": {**(ran.get("env") or {}), **(own.get("env") or {})}})
+        inc = config_search.incumbent(knobs, ran, own)
         left_h = max(0.0, self.timeline_h() - self.elapsed_h())
         budget = float(s[share]) * max(0.0, min(self.spec.budget_usd - self.spent(), left_h * self.price_h))
         conc, n = list(self.spec.workload.conc), [0]
@@ -3169,46 +3202,67 @@ class Orchestrator:
         def cost(_prev, cfg, dur):  # every point is its own engine job: each pays an engine start (prev None)
             return config_search.point_seconds(knobs, None, cfg, dur, len(conc), s["restart_s"]) / 3600 * self.price_h
 
-        session_fn = None
-        if not self.dry:
-            mod_name = _custom_job_module()
-            if mod_name:
-                import importlib
-                plugin = importlib.import_module(mod_name)
-                session_fn = getattr(plugin, "tune_session", None)
+        session_fn = None if self.dry else config_search.job_hook("tune_session")
+        session_tag = f"tune-{key}-session"
+        max_s = max(1, math.ceil(3600 * budget / self.price_h)) if self.price_h else 0
         session_params = {
             "key": key,
             "conc": conc,
             "job_suffix": f"tune-{key}",
             "layout": steering.deployed_plan(self.rid),
-            "run_dir": str(self.dir / "jobs" / f"tune-{key}-session"),
+            "run_dir": str(self.dir / "jobs" / session_tag),
             "restart_s": s["restart_s"],
             "budget_usd": budget,
+            "max_s": max_s,
             "incumbent": inc,
         }
+        reported_minutes = 0.0
+        expired = threading.Event()
+
+        @contextlib.contextmanager
+        def tracked_session():
+            # One lease, one jobs entry. Include setup and teardown, but not the wait for a GPU.
+            self.rec("jobs", "job_start", job="tune_session", tag=session_tag, gpu=True, timeout_s=max_s, max_s=max_s)
+            start = time.monotonic()
+            error = None
+            try:
+                with session_fn(self.rid, self.spec.model_dump(), integ, session_params) as session:
+                    yield session
+            except BaseException as exc:
+                error = f"{type(exc).__name__}: {exc}"[:400]
+                raise
+            finally:
+                minutes = max(reported_minutes, (time.monotonic() - start) / 60)
+                self.rec("jobs", "job_done", job="tune_session", tag=session_tag, gpu=True, max_s=max_s,
+                         rc=1 if error else 0, error=error, minutes=minutes, cost_usd=minutes * self.price_h / 60)
 
         with contextlib.ExitStack() as stack:
-            active_session: list = [None]
+            active_session = None
 
             def measure(cfg, dur, rep):
+                nonlocal active_session, reported_minutes
                 conf, env = config_search.overrides(knobs, cfg)
                 n[0] += 1
                 if session_fn is not None:
                     self.check()
-                    if active_session[0] is None:
+                    if active_session is None:
                         self.wait_while_held("resin", f"tune-{key}")
                         try:
                             stack.enter_context(low_priority_lease(
                                 self.spec.hardware.count, f"run-{self.rid}-tune-{key}", on_wait=self.waiting,
-                                place=self.rid, should_stop=self.stop_requested,
+                                place=self.rid, should_stop=self.stop_requested, max_s=max_s, on_overrun=expired.set,
                                 promoted=self.lane_priority, priority=self.run_class()))
                         except InterruptedError as e:
                             raise Halt("stopped", str(e)) from e
-                        active_session[0] = stack.enter_context(
-                            session_fn(self.rid, self.spec.model_dump(), integ, session_params))
-                    sess = active_session[0]
+                        active_session = stack.enter_context(tracked_session())
+                    if expired.is_set():
+                        raise Halt("stopped", "config search exceeded its GPU lease")
+                    sess = active_session
                     res = (sess.measure(conf, env, conc, int(dur), rep) if hasattr(sess, "measure")
                            else sess(conf, env, conc, int(dur), rep))
+                    reported_minutes += float(res.get("minutes") or 0)
+                    if expired.is_set():
+                        raise Halt("stopped", "config search exceeded its GPU lease")
                 else:
                     res = self.job("resin", {"oracle_file": None, "conc": conc, "duration_s": int(dur), "resin_src": str(integ),
                                              "diagnostic": False, "profile": False, "skip_accuracy": True,
@@ -3263,12 +3317,17 @@ class Orchestrator:
         integ, _ = self.integration()
         f = integ / "arc_engine.json"
         cfg = json.loads(f.read_text()) if f.is_file() else {}
-        conf, env = config_search.overrides(knobs, pick["cfg"])
-        cfg.update(conf)
-        if env:
-            cfg["env"] = {**(cfg.get("env") or {}), **env}
-        f.write_text(json.dumps(cfg, indent=1, sort_keys=True) + "\n")
         diff = config_search.changed(pick["cfg"], inc)
+        conf, env = config_search.overrides(knobs, diff)
+        canonicalize = config_search.job_hook("canonicalize_engine_config")
+        if canonicalize and conf:
+            conf = canonicalize(conf)
+        updated = {**cfg, **conf}
+        if env:
+            updated["env"] = {**(cfg.get("env") or {}), **env}
+        if updated == cfg:
+            return None
+        f.write_text(json.dumps(updated, indent=1, sort_keys=True) + "\n")
         git = ["git", "-c", "user.name=arc", "-c", "user.email=arc@localhost"]
         # a revert leaves the file marked skip-worktree in a sparse checkout, and git then ignores our new content
         subprocess.run(["git", "update-index", "--no-skip-worktree", "arc_engine.json"], cwd=str(integ),
@@ -3287,14 +3346,14 @@ class Orchestrator:
             raise
         perf = v.get("perf") or {}
         # the judge's own rejections all hold here: fidelity, accuracy, the SLO, reliability and speed
-        ok = v["verdict"] in ("confirmed", "neutral") and (perf.get("delta_pct") or 0) > 0
+        ok = v["verdict"] == "confirmed" and (perf.get("delta_pct") or 0) > 0
         if not ok:
             subprocess.run(git + ["revert", "--no-edit", commit], cwd=str(integ), check=True, capture_output=True)
             self.rec("tune", "config_rejected", key=key, settings=diff, numerics=num, commit=commit,
                      verdict=v["verdict"], reason=v["reason"], summary=f"config search ({key}): {diff} not adopted: "
                                                                        f"{v['reason']}"[:300])
             return None
-        self.rec("loop", "config_baseline", round=self.round_no, key=key, settings=diff, numerics=num, commit=commit,
+        self.rec("loop", "config_baseline", round=self.round_no, key=key, tag=tag, settings=diff, numerics=num, commit=commit,
                  verdict=v["verdict"], reason=v["reason"], result=res,
                  summary=f"tuned baseline ({key}): {diff}: {v['reason']}"[:300])
         self.record_points(res, role="ours", round_no=self.round_no, tag=tag)
@@ -3348,7 +3407,7 @@ class Orchestrator:
         that finishes after the veto stays on the record in the gate stream and never reopens it, and integrate()
         never merges it. A merge is always recorded as it happened (the owner can't veto a lever being merged)."""
         if "request" not in kw and status != "merged" \
-                and (self.lever_states().get(lever) or {}).get("status") == "vetoed":
+                and (self.lever_states().get(lever) or {}).get("status") in ("merged", "vetoed"):
             return
         self.rec("levers", "lever_status", lever=lever, status=status, **kw)
         self.write_levers()
@@ -3364,39 +3423,59 @@ class Orchestrator:
         (self.dir / "levers.json").write_text(json.dumps(out, indent=1))
 
     def rank(self, rows: list[dict]) -> list[dict]:
-        """Open levers by expected gain: est. gain x the gap of the phase it targets x the regime's weight, boosted by
-        what inference-observe saw (KV thrash, prefill interference, expert imbalance, TTFT tails), and weighted by the
-        knowledge base's most recent applicable result for the same lever in the same scope (a prior, shown with its
-        evidence; never a product of several)."""
+        """Estimate recoverable workload time, then apply scheduling preferences only to priority.
+
+        A regime-independent lever addresses the mean *fraction* of its phase's step time above
+        floor across decode regimes, not just the largest absolute gap in the slowest regime.
+        """
         self.kb_check_chain()
         scope, have = self.kb_scope(), self.capabilities()
         sig = self.latest_signals()
         boost = {}
-        if (sig.get("kv") or {}).get("thrash_onset") is not None or (sig.get("prefix_hit_rate") or 1) < 0.7:
+        hit_rate = sig.get("prefix_hit_rate")
+        if (sig.get("kv") or {}).get("thrash_onset") is not None or (hit_rate is not None and hit_rate < 0.7):
             boost["sched"] = boost.get("sched", 1) * 1.5
         if ((sig.get("step_mix") or {}).get("mixed_steps_frac") or 0) > 0.3:
             boost["sched"] = boost.get("sched", 1) * 1.3
         imb = (sig.get("expert_imbalance") or {}).get("max_over_mean_per_layer") or []
         moe_boost = 1.3 if imb and max(imb) > 2.0 else 1.0
         tops = {r["regime"]: r for r in rows if r.get("total")}
-        decode_tops = [k for k in tops if not k.startswith("prefill")]
-        # each regime's weight is its measured share of the served workload's step time (lessons #4, #5): prefill
-        # rows the mean prompt share over the workload's points, a decode row the decode share at its nearest point
-        wr = self.workload_regime()
-        shares = {int(c): v for c, v in (wr or {}).get("shares", {}).items()}
+        decode_tops = [r for name, r in tops.items() if name.startswith("decode")]
+        wr = self.workload_regime() or {}
+        shares = {int(c): v for c, v in (wr.get("shares") or {}).items()}
+        prefill_share = wr.get("prefill_share", 1.0 - wr.get("decode_share", 0.8))
+        decode_share = wr.get("decode_share", 1.0 - prefill_share)
 
-        def weight(regime: str) -> float:
-            if not shares:
-                return 0.2 if regime.startswith("prefill") else 0.8 / max(1, len(decode_tops))
-            if regime.startswith("prefill"):
-                return wr["prefill_share"]
-            m = re.match(r"decode b(\d+)", regime)
-            near = min(shares, key=lambda c: abs(c - int(m.group(1)))) if m else None
-            return (1.0 - (shares[near] if near is not None else wr["prefill_share"])) / max(1, len(decode_tops))
+        def fraction(row: dict) -> float:
+            wall = (tops.get(row["regime"]) or row)["measured_ms"]
+            return min(1.0, max(0.0, row["gap_ms"] / wall)) if wall > 0 else 0.0
+
+        def opportunity(phase: str | None, regime: str | None) -> tuple[float, float | None]:
+            if phase in ("decode", "step", "specdec"):
+                candidates = [r for r in decode_tops if r.get("gap_ms") is not None]
+            else:
+                candidates = [r for r in rows if not r.get("total") and r.get("phase") == phase and phase]
+            if regime:
+                candidates = [r for r in candidates if r["regime"] == regime]
+            if not candidates:
+                return 0.08, None  # unmeasured opportunity, not a measured step gap
+            if candidates[0]["regime"].startswith("prefill"):
+                share = prefill_share
+            elif not regime:
+                share = decode_share
+            else:
+                # A lever targeting only one batch gets that point's share, split across regimes.
+                match = re.match(r"decode b(\d+)", regime)
+                near = min(shares, key=lambda c: abs(c - int(match.group(1)))) if shares and match else None
+                share = (1.0 - shares[near] if near is not None else decode_share) / max(1, len(decode_tops))
+            n = len(candidates)
+            return (share * sum(map(fraction, candidates)) / n, sum(r["gap_ms"] for r in candidates) / n)
+
         out = []
         from arc.kb import registry
         enabled = [c for c in (self.capability_match()["enabled"] if self.read("capabilities") else [])]
-        for lever, st in self.lever_states().items():
+        states = self.lever_states()
+        for lever, st in states.items():
             if st.get("status") != "proposed":
                 continue
             cov = registry.covered(lever, enabled)
@@ -3413,18 +3492,12 @@ class Orchestrator:
             if isinstance(est, (int, float)) and est <= 0:
                 self.set_lever(lever, "parked", evidence=f"zero estimated gain ({est}%): not staffed")
                 continue
-            cand = [r for r in rows if not r.get("total") and r["phase"] == st.get("phase")]
-            if st.get("regime"):
-                cand = [r for r in cand if r["regime"] == st["regime"]] or cand
-            if cand:
-                gap = max(cand, key=lambda r: r["gap_ms"])
-                w = weight(gap["regime"])
-                gain_ms = (20 if est is None else est) / 100 * gap["gap_ms"]
-                score = gain_ms * w / max(1e-6, (tops.get(gap["regime"]) or gap)["measured_ms"])
-                gap_ms, regime = gap["gap_ms"], gap["regime"]
-            else:  # no accounting row for it (traffic, TTFT): its estimate against the top regime's step
-                score = (10 if est is None else est) / 100 * 0.3
-                gap_ms, regime = None, st.get("regime")
+            regime = st.get("regime")
+            available, gap_ms = opportunity(st.get("phase"), regime)
+            if est is None:
+                est = 20 if gap_ms is not None else 10
+            raw_gain_pct = min(100.0, max(0.0, est)) * min(1.0, max(0.0, available))
+            score = raw_gain_pct / 100
             score *= boost.get(lane, 1.0) * (moe_boost if "moe" in lever.lower() or "expert" in lever.lower() else 1.0)
             arch_weights = getattr(self, "_architect_lane_weights", None) or {}
             score *= float(arch_weights.get(lane, 1.0))
@@ -3434,17 +3507,17 @@ class Orchestrator:
                 prior, why = invent.track_prior()
             score *= prior
             if st.get("valley_followup") and st.get("base_commit"):
-                score = max(score * 4.0, 0.12)
+                score *= 4.0
             elif str(st.get("source") or "").startswith("architect"):
-                score = max(score * 2.0, 0.06)
+                score *= 2.0
             elif str(st.get("source") or "").startswith("seed catalog"):
-                # Fallback seed catalog uses broad uncalibrated mock gain %; let grounded architect/winner levers lead.
                 score *= 0.55
             if st.get("review_fix") and st.get("base_commit"):
-                score = max(score * 3.0, 0.05)
+                score *= 3.0
             item = {"lever": lever, "lane": lane, "phase": st.get("phase"), "regime": regime, "gap_ms": gap_ms,
-                    "est_gain_pct": st.get("est_gain_pct"), "score": round(score, 5),
-                    "expected_gain_pct": round(100 * score, 2), "source": st.get("source"), "status": "proposed",
+                    "est_gain_pct": st.get("est_gain_pct"), "score": round(score, 5), "priority_score": round(score, 5),
+                    "raw_gain_pct": raw_gain_pct, "expected_gain_pct": round(raw_gain_pct, 2),
+                    "source": st.get("source"), "status": "proposed",
                     "kb_prior": prior, "kb": [{k: w.get(k) for k in ("id", "verdict", "condition", "date",
                                                                       "older", "skipped")} for w in why]}
             for opt_k in ("base_commit", "brief_note", "resume_agent", "review_fix", "playbook_id",
@@ -3452,7 +3525,7 @@ class Orchestrator:
                 if st.get(opt_k):
                     item[opt_k] = st[opt_k]
             out.append(item)
-        return sorted(out, key=lambda x: -x["score"])
+        return steering.distinct_levers(sorted(out, key=lambda x: -x["priority_score"]), states)
 
     def quant_text(self) -> str:
         """What the owner's fidelity.lossy means for an agent's brief (docs/quantization.md)."""
@@ -3478,7 +3551,7 @@ class Orchestrator:
                "ACC_TOL": self.spec.fidelity.accuracy_tol, "ACC_REF": (ref.get("accuracy") or {}).get("acc"),
                "RUNNER": (feas.get("resin") or {}).get("name") or "none yet (port lane)", "AGENT": name, "LANE": lane,
                "WT": str(wt), "BRANCH": branch, "LT": agents.LANE_TOOLS,
-               "ITERS": max(self.spec.lanes.max_iterations, 6) if lane == "port" else self.spec.lanes.max_iterations,
+               "ITERS": self.spec.lanes.max_iterations,
                "LEVER": lever.get("lever"), "PHASE": lever.get("phase"), "REGIME": row.get("regime") or lever.get("regime"),
                "GAP": row.get("gap_ms"), "FLOOR": row.get("floor_ms"), "MEASURED": row.get("measured_ms"),
                "ACCOUNTING": self._table(rows), "CC": GPUS[self.spec.hardware.gpu]["cc"],
@@ -3496,6 +3569,8 @@ class Orchestrator:
         brief = agents.render(lane, ctx) + self.steer.brief_section(  # the owner's direction so far, and how
             {"agent": name, "lane": lane, "lever": lever.get("lever"),  # more arrives while it works
              "round": getattr(self, "round_no", 0), "brief_note": "\n\n".join(note_parts) or None}, agents.LANE_TOOLS)
+        # Read the base before the process can make its first commit.
+        base_commit = lever.get("review_base") or agents.head(wt)
         try:
             rec = agents.start(self.rid, name, lane, brief, wt, mock=self.mock_agents,
                                budget_usd=lever.get("budget_usd") or self.meter.cap_for(name),
@@ -3504,7 +3579,7 @@ class Orchestrator:
                                model_socket=None if agents.active_backend() == "agy" else self.proxy_socket(name))
         except agents.SandboxUnavailable as e:  # fail closed: no lane runs unsandboxed
             raise Halt("sandbox", f"lanes refused: no working sandbox ({e})") from e
-        self.rec("agents", "agent_start", **rec, branch=branch, base_commit=lever.get("review_base") or agents.head(wt),
+        self.rec("agents", "agent_start", **rec, branch=branch, base_commit=base_commit,
                  lever=lever.get("lever"), phase=lever.get("phase"),
                  regime=lever.get("regime"), round=getattr(self, "round_no", 0), kb=kb_ids)
         return rec
@@ -3541,19 +3616,27 @@ class Orchestrator:
         integ, _ = self.integration()
         base = agents.head(integ)
         started = []
-        existing_done = {r.get("agent") for r in self.read("agents") if r.get("kind") == "agent_done"}
+        wave_start = len(self.read("gate"))
+        history = self.read("agents")
+        existing_agents = {r["agent"] for r in history if r.get("kind") in ("agent_start", "agent_done")}
+        starts = {r["agent"]: r for r in history if r.get("kind") == "agent_start"}
+        reserved = set()
         named = []
-        for i, pk in enumerate(picks):
-            res_ag = pk.get("resume_agent")
-            if res_ag and self.was_cut_off(res_ag):
-                named.append((res_ag, pk))
-                continue
-            idx = i + 1
-            cand = f"{pk['lane']}-r{self.round_no}-{idx}"
-            while cand in existing_done and not self.was_cut_off(cand):
-                idx += 1
-                cand = f"{pk['lane']}-r{self.round_no}-{idx}"
-            named.append((cand, pk))
+        for i, pk in enumerate(picks, 1):
+            def resumable(name):
+                start = starts.get(name)
+                return (name not in reserved and start and start.get("lever") == pk.get("lever")
+                        and start.get("lane") == pk["lane"] and start.get("base_commit") == base
+                        and self.was_cut_off(name))
+
+            name = pk.get("resume_agent")
+            if not resumable(name):
+                name = f"{pk['lane']}-r{self.round_no}-{i}"
+                while name in reserved or (name in existing_agents and not resumable(name)):
+                    i += 1
+                    name = f"{pk['lane']}-r{self.round_no}-{i}"
+            reserved.add(name)
+            named.append((name, pk))
         for name, pk in self.steer.propose_lanes(self.round_no, named):  # `lane-<agent>`: the owner may veto or edit
             if pk.get("base_commit") and not pk.get("review_base"):
                 pk = {**pk, "review_base": base}
@@ -3567,7 +3650,9 @@ class Orchestrator:
                             f"{pk['base_commit'][:10]} (conflicts in {m.get('conflicts')}); merge/rebase onto "
                             f"{base[:10]} before gating so you do not regress merged wins.")
                     pk = {**pk, "brief_note": (str(pk.get("brief_note") or "") + " " + note).strip()}
-            if self.resume_cut_off(name):  # the model API cut its last session off: that session continues
+            if name in existing_agents:
+                if not self.resume_cut_off(name):
+                    raise Halt("resume", f"{name} no longer qualifies for continuation")
                 self.steer.acted(f"lane-{name}", f"{name} resumed")
                 if pk["lane"] != "port":
                     self.set_lever(pk["lever"], "staffed", owner=name,
@@ -3581,7 +3666,10 @@ class Orchestrator:
             started.append(name)
         self.wait_agents(started, limit_s=(10 * 60 if self.mock_agents else 6 * 3600))
         self.guard()
-        return [r for r in self.read("gate") if r.get("kind") == "gate_verdict" and r.get("agent") in started]
+        wave = self.read("gate")[wave_start:]
+        requested = {(r["agent"], r["request"]) for r in wave
+                     if r.get("kind") == "gate_requested" and r.get("agent") in started}
+        return [r for r in wave if r.get("kind") == "gate_verdict" and (r.get("agent"), r.get("request")) in requested]
 
     def _api_cut_off(self, n: str, out: dict, budget_usd) -> tuple[int, float] | None:
         """(resumes so far, budget left) when the model API cut agent `n` off and it may resume; else None."""
@@ -3818,7 +3906,18 @@ class Orchestrator:
             if self._gate_halt is None:
                 self._gate_halt = h
         except Exception as e:  # noqa: BLE001
-            self.log(f"concurrent gate {req.get('request')} failed unexpectedly: {type(e).__name__}: {e}")
+            why = f"concurrent gate {req['request']} failed unexpectedly: {type(e).__name__}: {e}"[:500]
+            self.log(why)
+            # A failure after publication must not replace a completed, signed verdict.
+            if not any(r.get("kind") == "gate_verdict" and r.get("request") == req["request"] for r in self.read("gate")):
+                self._fail_request(req, why)
+
+    def _fail_request(self, req: dict, reason: str) -> None:
+        fields = {k: req.get(k) for k in ("request", "agent", "lane", "lever", "branch", "commit")}
+        self.rec("gate", "gate_verdict", **fields, verdict="failed", reason=reason, blocked=[reason])
+        lever = req.get("lever")
+        if lever and req.get("lane") != "port" and self.lever_states().get(lever, {}).get("status") not in ("merged", "vetoed"):
+            self.set_lever(lever, "failed", owner=req.get("agent"), evidence=reason)
 
     def serve_requests(self) -> None:
         """Check the ledger, read the agents' spools, record operator acceptances, then run queued negative-control,
@@ -3846,9 +3945,18 @@ class Orchestrator:
         g_recs = self.read("gate")
         judged_g = {r["request"] for r in g_recs if r.get("kind") == "gate_verdict"}
         max_par = self._max_parallel_gates()
+        attempts: dict[str, set[str]] = {}
         for r in g_recs:
-            rq = r.get("request")
-            if r.get("kind") != "gate_requested" or rq in judged_g or rq in self.gate_threads:
+            if r.get("kind") != "gate_requested":
+                continue
+            rq = r["request"]
+            seen = attempts.setdefault(r["agent"], set())
+            seen.add(rq)  # include completed and running attempts, even after a restart
+            if rq in judged_g or rq in self.gate_threads:
+                continue
+            if len(seen) > self.spec.lanes.max_iterations:
+                self._fail_request(r, "max_iterations reached")
+                judged_g.add(rq)
                 continue
             if (self.lever_states().get(r.get("lever")) or {}).get("status") == "vetoed":
                 self.rec("gate", "gate_verdict", request=rq, agent=r["agent"], lane=r.get("lane"),
@@ -3933,6 +4041,10 @@ class Orchestrator:
             return c
 
         if cmd == "gate":
+            attempts = {r["request"] for r in self.read("gate") if r.get("kind") == "gate_requested" and r.get("agent") == agent}
+            if request in attempts:
+                return []  # crash after the append but before spool_ingested
+            need(len(attempts) < self.spec.lanes.max_iterations, "max_iterations reached")
             need(text(args.get("lever"), 600) and text(args.get("note"), 2000, optional=True), "lever or note invalid")
             c = commit_on_branch()
             lever = start.get("lever") if start.get("lane") not in ("port", "winner") and start.get("lever") \
@@ -3975,10 +4087,12 @@ class Orchestrator:
         if cmd == "propose":
             items = args.get("items")
             need(isinstance(items, list) and len(items) <= 50, "items must be a list of at most 50 levers")
-            known, out = set(self.lever_states()), []
+            states = self.lever_states()
+            known, out = set(states), []
             for it in items:
                 need(isinstance(it, dict) and isinstance(it.get("lever"), str) and it.get("lane") in LEVER_LANES
                      and (it.get("phase") is None or isinstance(it.get("phase"), str))
+                     and text(it.get("playbook_id"), 200, optional=True)
                      and (it.get("regime") is None or isinstance(it.get("regime"), str))
                      and (it.get("evidence") is None or isinstance(it.get("evidence"), str))
                      and (it.get("est_gain_pct") is None or isinstance(it.get("est_gain_pct"), (int, float)))
@@ -3991,11 +4105,12 @@ class Orchestrator:
                     rg = it["regime"].strip()[:100] if isinstance(it.get("regime"), str) else None
                     ev = it["evidence"].strip()[:4000] if isinstance(it.get("evidence"), str) else None
                     out.append(("levers", "lever_proposed", dict(
-                        lever=lv, lane=it["lane"], phase=ph, regime=rg,
+                        lever=lv, lane=it["lane"], phase=ph, regime=rg, playbook_id=it.get("playbook_id"),
                         est_gain_pct=it.get("est_gain_pct"), evidence=ev,
                         provides=[x.strip()[:80] for x in (it.get("provides") or [])[:5]],
                         status="proposed", source=agent)))
-            return out
+            unique = steering.distinct_levers([kw for _, _, kw in out], states, incoming=True)
+            return [("levers", "lever_proposed", kw) for kw in unique]
         need(text(args.get("summary"), 4000), "summary invalid")
         return [("agents", "agent_report", dict(agent=agent, lane=start["lane"], summary=args["summary"]))]
 
@@ -4267,32 +4382,121 @@ class Orchestrator:
                  f", {fields['seconds']:.0f} s, ${fields['usd']:.2f}")
         return body
 
+    def _judge_gate_accuracy(self, req: dict, wt: Path, res: dict, phase: str | None) -> tuple[dict, dict]:
+        """Only an otherwise clean, borderline GSM8K failure can buy a second measurement."""
+        from copy import copy
+
+        from arc.accuracy import needs_escalation
+
+        f = getattr(self.spec, "fidelity", None)
+        target = getattr(f, "accuracy_escalate_n", None)
+        lane = req.get("lane")
+        if not target or f.accuracy_eval != "gsm8k":
+            return self.judge(res, phase, lane), res
+
+        ref = self.result("reference") or {}
+        primary = ref.get("accuracy") or {}
+
+        def judge_with(candidate: dict, score: dict) -> dict:
+            # Gates run concurrently: scope the reference to this call, never patch
+            # the run's phase record or the shared orchestrator's result method.
+            view = copy(self)
+            view.result = lambda name: {**ref, "accuracy": score} if name == "reference" else self.result(name)
+            return view.judge(candidate, phase, lane)
+
+        first = primary
+        n = (res.get("accuracy") or {}).get("n")
+        if (n and n == f.gsm8k_n() and n < target == primary.get("n")
+                and len(primary.get("correct") or []) == target):
+            # GSM8K subsets are deterministic prefixes, never extrapolate a score.
+            rows = primary["correct"][:n]
+            first = {**primary, "n": n, "correct": rows, "acc": sum(rows) / n}
+        v = judge_with(res, first)
+        acc = v.get("accuracy") or {}
+        checks = acc.get("checks") or {}
+        perf = v.get("perf") or {}
+        if (v["verdict"] != "rejected" or not needs_escalation(checks.get("gsm8k") or {}, target,
+                                                              f.accuracy_escalate_min_p)
+                or any(not check["pass"] for check in checks.get("evals", []))
+                or v.get("blocked") != [acc.get("why")] or v.get("broken") or (v.get("slo") or {}).get("broken")
+                or not (v.get("reliability") or {}).get("pass") or perf.get("ttft_regression")
+                or perf.get("delta_pct", 0) <= -3):
+            return v, res
+
+        full = next((score for score in (primary, ref.get("accuracy_full"), ref.get("full_accuracy"))
+                     if score and score.get("n") == target), None)
+        if not full or full.get("acc") is None or broken_output({"accuracy": full}, None):
+            self.log(f"{req['request']}: no valid GSM8K reference at n={target}; keeping the first rejection")
+            return v, res
+
+        tag = f"{req['request']}-accuracy-{target}"
+        params = {"accuracy_only": True, "accuracy_n": target, "ref_accuracy": full,
+                  "oracle_file": ref.get("oracle_file"), "resin_src": str(wt), "job_suffix": tag,
+                  "conc": [], "profile": False, "diagnostic": False, "layout": steering.deployed_plan(self.rid)}
+        if self.spec.setting:
+            params["setting"] = self.spec.setting
+        second = self.job("resin", params, tag)
+        score = second.get("accuracy") or {}
+        problems = broken_output(second, {**ref, "accuracy": full})
+        reliability = failures.reliability(second)
+        if not reliability["pass"]:
+            problems.append(reliability["reason"])
+        if second.get("error") or score.get("n") != target or problems:
+            why = second.get("error") or "; ".join(problems) or f"expected {target} answers, got {score.get('n')}"
+            v = {**v, "reason": f"GSM8K stage 2 invalid: {why}"}
+            stage2 = {**score, "pass": False, "why": v["reason"]}
+        else:
+            # Keep the first job's performance, fidelity, and every other eval.
+            res = {**res, "accuracy": score}
+            v = judge_with(res, full)
+            stage2 = v["accuracy"]
+        v.update(escalated=True, accuracy_stage1={k: x for k, x in acc.items() if k != "correct"},
+                 accuracy_stage2={k: x for k, x in stage2.items() if k != "correct"})
+        return v, res
+
     def run_gate(self, req: dict) -> dict:
-        prior_pass = [g for g in self.read("gate") if g.get("kind") == "gate_verdict"
-                      and g.get("lane") == req.get("lane") and g.get("commit") == req.get("commit")
-                      and g.get("verdict") in ("confirmed", "neutral")]
-        if prior_pass:
-            self.log(f"reusing already-passing gate verdict {prior_pass[-1]['request']} for commit {req['commit'][:8]}")
-            prev = prior_pass[-1]
-            self.rec("gate", "gate_started", request=req["request"], agent=req["agent"])
-            stored = self.rec("gate", "gate_verdict", sign=True, request=req["request"], agent=req["agent"],
-                              lane=req.get("lane"), lever=req["lever"], change=req.get("change"),
-                              branch=req.get("branch"), commit=req["commit"], verdict=prev["verdict"],
-                              reason=f"reused {prev['request']}: {prev.get('reason', '')}",
-                              **{k: prev[k] for k in ("rule", "fidelity", "accuracy", "points", "step_c1_ms", "review",
-                                                      "pass", "ran", "switch") if k in prev},
-                              **self.proof_fields())
-            self.anchor.commit()
-            return stored
+        def baseline_id() -> tuple[str | None, str | None]:
+            base = self.baseline()
+            commit = (base.get("engine_commit") or base.get("commit")
+                      or ((base.get("code") or {}).get("engine") or {}).get("commit"))
+            tag = base.get("tag") or base.get("job_tag")
+            if not commit or not tag:
+                # Integration and tuning records can carry identity outside the result.
+                last = next((r for r in reversed(self.read("loop"))
+                             if r.get("kind") in ("integration", "config_baseline", "layout_baseline")
+                             and r.get("result")), {})
+                if last.get("result") == base:
+                    commit, tag = last.get("commit") or commit, last.get("tag") or tag
+            return commit, tag
+
+        base_commit, base_tag = baseline_id()
+        st = self.lever_states().get(req["lever"], {})
+        playbook_id = req.get("playbook_id") or st.get("playbook_id")
+        prev = next((g for g in reversed(self.read("gate")) if g.get("kind") == "gate_verdict"
+                     and g.get("lane") == req.get("lane") and g.get("commit") == req["commit"]
+                     and (base_commit or base_tag)
+                     and (g.get("baseline_commit"), g.get("baseline_tag")) == (base_commit, base_tag)), None)
+        # A newer rejection, invalid signature or incomplete load supersedes any earlier pass.
+        if prev and (prev.get("verdict") not in ("confirmed", "neutral") or prev.get("blocked")
+                     or not signing.verify(prev) or not self._complete_load(prev)):
+            prev = None
         self.rec("gate", "gate_started", request=req["request"], agent=req["agent"])
         if req.get("lane") != "port":
             self.set_lever(req["lever"], "testing", owner=req["agent"], evidence=f"gate {req['request']}")
         ran, switch = "not recorded", None  # what the engine reports it ran, and the settings it ran with
-        try:  # measure the exact commit, in a checkout of the orchestrator's own (the lane's clone may move on)
-            with self._git_lock:
-                wt, _ = agents.worktree(self.rid, f"gate-{req['request']}", req["commit"], sparse=self.sparse)
-        except Exception as e:  # noqa: BLE001
-            wt, v = None, {"verdict": "failed", "reason": f"no checkout of {req['commit'][:12]}: {e}"[:400]}
+        if prev:
+            self.log(f"reusing already-passing gate verdict {prev['request']} for commit {req['commit'][:8]}")
+            wt, ran, switch = None, prev.get("ran", ran), prev.get("switch")
+            v = {k: prev[k] for k in ("verdict", "rule", "fidelity", "accuracy", "points", "step_c1_ms", "review",
+                                      "perf", "slo", "reliability", "alerts", "broken", "blocked", "band_info",
+                                      "escalated", "accuracy_stage1", "accuracy_stage2") if k in prev}
+            v["reason"] = f"reused {prev['request']}: {prev.get('reason', '')}"
+        else:
+            try:  # measure the exact commit; the lane's clone may move on
+                with self._git_lock:
+                    wt, _ = agents.worktree(self.rid, f"gate-{req['request']}", req["commit"], sparse=self.sparse)
+            except Exception as e:  # noqa: BLE001
+                wt, v = None, {"verdict": "failed", "reason": f"no checkout of {req['commit'][:12]}: {e}"[:400]}
         if wt is not None:
             try:
                 switch = engine_settings(wt)
@@ -4301,20 +4505,20 @@ class Orchestrator:
                 if not self.dry and saved_p.is_file():
                     try:
                         cand_res = json.loads(saved_p.read_text())
-                        eng_commit = (((cand_res.get("code") or {}).get("engine") or {}).get("commit"))
-                        pts = cand_res.get("points") or []
-                        if (eng_commit == req["commit"] and not cand_res.get("error")
-                                and pts and all(p.get("valid") is not False for p in pts)):
+                        eng_commit = ((cand_res.get("code") or {}).get("engine") or {}).get("commit")
+                        if eng_commit == req["commit"] and self._complete_load(cand_res):
                             res = cand_res
-                            self.log(f"reusing completed H200 gate result for {req['request']} ({req['commit'][:10]})")
-                    except (OSError, ValueError):
+                            self.log(f"reusing completed gate result for {req['request']} ({req['commit'][:10]})")
+                    except (OSError, ValueError, TypeError, AttributeError):
                         res = None
                 if res is None:
                     res = self.engine_job(wt, tag=req["request"], diagnostic=False)
                 ran = res.get("attention_used") or "not recorded"  # the engine's own report, copied as it is
-                st = self.lever_states().get(req["lever"], {})
-                v = self.judge(res, st.get("phase"), req.get("lane")) if not res.get("error") else \
-                    {"verdict": "failed", "reason": res["error"][:500]}
+                if res.get("error"):
+                    v = {"verdict": "failed", "reason": res["error"][:500]}
+                else:
+                    base_commit, base_tag = baseline_id()
+                    v, res = self._judge_gate_accuracy(req, wt, res, st.get("phase"))
                 self.quality_alert(req["request"], v.get("alerts") or [], v["verdict"])
                 if not res.get("error"):
                     self.record_points(res, role="candidate", round_no=getattr(self, "round_no", 0),
@@ -4387,12 +4591,13 @@ class Orchestrator:
             finally:
                 with self._git_lock:
                     agents.remove_worktree(wt)
-        if v["verdict"] == "confirmed" or (req.get("lane") == "port" and v["verdict"] == "neutral"):
+        if not v.get("review") and (v["verdict"] == "confirmed" or (req.get("lane") == "port" and v["verdict"] == "neutral")):
             v["review"] = self.review_candidate(req)  # only a change that would merge costs a review
         self.guard()
         # pass, the run, model and GPU, the engine's report of what ran and the settings: what a capability proof reads
         sha, stored = self.signed_record("gate", "gate_verdict", request=req["request"], agent=req["agent"],
                                          lane=req.get("lane"), lever=req["lever"], change=req.get("change"),
+                                         playbook_id=playbook_id, baseline_commit=base_commit, baseline_tag=base_tag,
                                          branch=req.get("branch"), commit=req["commit"], **v,
                                          **{"pass": v["verdict"] == "confirmed"}, **self.proof_fields(), ran=ran,
                                          switch=switch)
@@ -4405,7 +4610,7 @@ class Orchestrator:
             self.set_lever(req["lever"], "review_blocked" if blocked else v["verdict"], owner=req["agent"],
                            evidence=self._blocked_text(st) if blocked else v.get("reason"),
                            branch=req.get("branch"), commit=req["commit"])
-        return v
+        return stored
 
     # ---- independent review (lessons #9, rubric #17) --------------------------------------------------------------
     def candidate_base(self, req: dict) -> str:
@@ -4413,7 +4618,7 @@ class Orchestrator:
         Port lanes always diff against integration so WIP continuations include every new port file."""
         if req.get("lane") == "port" or str(req.get("agent") or "").startswith("port-"):
             return agents.head(self.integration()[0])
-        start = next((r for r in self.read("agents") if r.get("kind") == "agent_start"
+        start = next((r for r in reversed(self.read("agents")) if r.get("kind") == "agent_start"
                       and r.get("agent") == req["agent"]), {})
         return start.get("base_commit") or agents.head(self.integration()[0])
 
@@ -4501,7 +4706,7 @@ class Orchestrator:
         try:
             _, files = review.diff(ROOT, self.candidate_base(req), req["commit"])
             res = review.run_negative_control(self.rid, req["request"], req["commit"], req["test"], req["plant"],
-                                              files, sparse=self.sparse)
+                                              files, sparse=self.sparse, git_lock=self._git_lock)
         except Exception as e:  # noqa: BLE001 - a broken control is a failed control, recorded
             res = {"commit": req["commit"], "passed": False, "why": f"{type(e).__name__}: {e}"[:400]}
         self.rec("negctl", "negctl_verdict", request=req["request"], agent=req["agent"], **res,
@@ -4519,15 +4724,15 @@ class Orchestrator:
     def cleared(self) -> list[dict]:
         """Gate verdicts of confirmed or review-blocked levers that may merge now (an owner accepted the findings, a
         negative control passed after the gate, or a prior integration was aborted/refused before finishing)."""
-        out = []
-        for lever, st in self.lever_states().items():
-            if st.get("status") not in ("review_blocked", "confirmed"):
-                continue
-            gates = [g for g in self.read("gate") if g.get("kind") == "gate_verdict" and g.get("lever") == lever
-                     and g.get("verdict") == "confirmed"]
-            if gates and review.status(self.rid, gates[-1])["clear"]:
-                out.append(gates[-1])
-        return out
+        states = self.lever_states()
+        latest = {}
+        for g in self.read("gate"):
+            lever = g.get("lever")
+            if (g.get("kind") == "gate_verdict" and states.get(lever, {}).get("status") in ("review_blocked", "confirmed")
+                    and self._on_integration(g.get("commit"))):
+                latest[lever] = g
+        # Never cherry-pick an earlier, faster gate over a superseding review fix.
+        return [g for g in latest.values() if g.get("verdict") == "confirmed" and review.status(self.rid, g)["clear"]]
 
     def accepted_practical(self) -> dict | None:
         """The last accepted engine's practical fidelity against the reference: its own measurement, else the
@@ -4588,7 +4793,14 @@ class Orchestrator:
             head = agents.head(integ)
         except Exception:  # noqa: BLE001
             return False
-        return self._is_ancestor(head, commit)
+        if self._is_ancestor(head, commit):
+            return True
+        # A verified abort restores the base tree by adding revert commits. Such a head is
+        # not an ancestor of the original candidate, but its exact base is still current.
+        abort = next((r for r in reversed(self.read("loop")) if r.get("kind") == "integration_aborted"
+                      and r.get("head") == head and r.get("restored_tree")), None)
+        return bool(abort and self._is_ancestor(abort.get("base"), commit)
+                    and agents.tree(integ) == abort["restored_tree"])
 
     def _review_findings_text(self, lever: str) -> str:
         gates = [r for r in self.read("gate")
@@ -4712,10 +4924,18 @@ class Orchestrator:
                 fid_ok, why_f = over is None, over or f"KL k3 {kl:.3g} is inside the owner's KL budget"
         broken = broken_output(res, self.result("reference"))  # NaN, empty or missing answers, the leak probe
         bpts = {p["conc"]: p for p in base.get("points") or [] if p.get("valid") is not False}
-        ratios, ttft_bad = [], False
-        for p in res.get("points") or []:
+        points = res.get("points") or []
+        invalid = [f"c{p.get('conc')}: invalid load point" for p in points if p.get("valid") is False]
+        observed = {p.get("conc") for p in points}
+        invalid.extend(f"c{c}: missing load point" for c in self.spec.workload.conc if c not in observed)
+        ratios, throughput, ttft_bad = [], [], False
+        for p in points:
             b = bpts.get(p.get("conc"))
-            if b and b.get("p90_intvty") and p.get("p90_intvty") and p.get("valid") is not False:
+            if not b or p.get("valid") is False:
+                continue
+            if (b.get("tput_per_gpu") or 0) > 0 and (p.get("tput_per_gpu") or 0) > 0:
+                throughput.append(p["tput_per_gpu"] / b["tput_per_gpu"])
+            if b.get("p90_intvty") and p.get("p90_intvty"):
                 ratios.append(p["p90_intvty"] / b["p90_intvty"])
                 if (b.get("p90_ttft") and p.get("p90_ttft")
                         and p["p90_ttft"] > max(TTFT_FACTOR * b["p90_ttft"], b["p90_ttft"] + TTFT_NOISE_FLOOR_S)):
@@ -4729,12 +4949,14 @@ class Orchestrator:
             delta = (bw / cw - 1) * 100 if bw and cw else 0.0
             metric = "c1 decode step time"
         tt = [b["p90_ttft"] / p["p90_ttft"] for p in res.get("points") or [] for b in [bpts.get(p.get("conc"))]
-              if b and b.get("p90_ttft") and p.get("p90_ttft")]
+              if b and b.get("p90_ttft") and p.get("p90_ttft") and p.get("valid") is not False]
+        tput_gain = (_geomean(throughput) - 1) * 100 if throughput else 0.0
         ttft_gain = (_geomean(tt) - 1) * 100 if tt else 0.0
         if tt and ttft_gain < -TTFT_GEOMEAN_MAX_DROP_PCT:
             ttft_bad = True
         ph_gain = self._phase_gain(base, res, phase)
         perf = {"metric": metric, "delta_pct": round(delta, 2), "ttft_gain_pct": round(ttft_gain, 2),
+                "tput_gain_pct": round(tput_gain, 2),
                 "phase": phase, "phase_gain_pct": ph_gain, "ttft_regression": ttft_bad,
                 "ttft_noise_floor_s": TTFT_NOISE_FLOOR_S}
         # the user's SLO at every load point (arc/slo.py): breaking it where the baseline met it rejects, whatever the
@@ -4749,7 +4971,9 @@ class Orchestrator:
         why_p = None
         if delta >= 3.0:
             why_p = f"{metric} {delta:+.1f}%"
-        elif ttft_gain >= 5.0 and delta > -1.0:
+        elif tput_gain >= 5.0 and delta > -2.0:
+            why_p = f"throughput per GPU {tput_gain:+.1f}% ({metric} {delta:+.1f}%)"
+        elif ttft_gain >= 10.0 and delta > -2.0:
             why_p = f"p90 TTFT {ttft_gain:+.1f}% faster ({metric} {delta:+.1f}%)"
         elif ph_gain is not None and ph_gain >= 20.0 and delta > -1.0:
             why_p = f"{phase} time -{ph_gain:.0f}% in the time accounting ({metric} {delta:+.1f}%)"
@@ -4759,7 +4983,7 @@ class Orchestrator:
         slow = (f"{metric} {delta:+.1f}%" + ("; p90 TTFT regressed >10%" if ttft_bad else "")
                 if delta <= -3.0 or ttft_bad else None)
         # each rule rejects on its own, and the reason lists every check that failed; `blocked` is all but the speed
-        blocked = [*broken, *(x for x, ok in ((why_l, lossy_ok), (why_a, acc_ok), (why_s, not why_s),
+        blocked = [*invalid, *broken, *(x for x, ok in ((why_l, lossy_ok), (why_a, acc_ok), (why_s, not why_s),
                                               (rel["reason"], rel["pass"])) if not ok)]
         failed = [*blocked, *([slow] if slow else [])]
         alerts = [] if fid_ok else [f"not a rejection: {why_f}"]
@@ -5300,7 +5524,7 @@ class Orchestrator:
                     if mt > best_m:
                         best_m, best_p = mt, p
         if best_p is None:
-            return None
+            return (self.baseline().get("signals") or {}).get("server_stats_delta")
         try:
             return json.loads(best_p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -5381,27 +5605,29 @@ class Orchestrator:
                 rid=self.rid,
                 checkout=integ,
                 diagnosis=diag,
-                existing_levers=sorted(states.keys()),
+                existing_levers={
+                    "merged": [k for k, st in states.items() if st.get("status") == "merged"],
+                    "open": [k for k, st in states.items() if st.get("status") in steering.OPEN_LEVER_STATES],
+                    "rejected": [k for k, st in states.items() if st.get("status") in ("rejected", "failed", "vetoed")],
+                },
                 rejected_summary=rejected,
                 use_web_research=(not self.dry) and (not _offline_mode()),
                 use_llm_architect=not self.dry,
                 mock=bool(self.mock_agents or self.dry),
             )
             added = 0
-            known = set(states.keys())
-            for prop in plan.get("proposals") or []:
-                lv = str(prop.get("lever") or "").strip()
-                if not lv or lv in known:
-                    continue
-                known.add(lv)
+            proposals = [{**p, "lever": " ".join(str(p.get("lever") or "").split())}
+                         for p in plan.get("proposals") or []]
+            for prop in steering.distinct_levers([p for p in proposals if p["lever"] not in states], states, incoming=True):
+                lv = prop["lever"]
                 self.rec(
                     "levers",
                     "lever_proposed",
                     lever=lv,
                     lane=prop.get("lane") or "step",
-                    phase=prop.get("phase") or "prefill",
+                    phase=architect.accounting_phase(prop.get("phase"), prop.get("lane") or "step"),
                     regime=None,
-                    est_gain_pct=float(prop.get("est_gain_pct") or 25.0),
+                    est_gain_pct=float(prop["est_gain_pct"] if prop.get("est_gain_pct") is not None else 25.0),
                     playbook_id=prop.get("playbook_id"),
                     allow_valley_dip=bool(prop.get("allow_valley_dip")),
                     valley_counter=prop.get("valley_counter"),
@@ -5433,18 +5659,36 @@ class Orchestrator:
             self.log(f"architect_turn skipped: {type(exc).__name__}: {exc}")
             return None
 
-    def meta_turn(self, verdicts: list[dict]) -> dict | None:
-        """Post-round recursive Meta-Learner: audit own decisions, promote discoveries, update rules."""
+    def meta_turn(self, verdicts: list[dict], integ: dict | None = None) -> dict | None:
+        """Audit all attempts, but credit only winners of the accepted integration gate."""
+        if getattr(self, "dry", False) or getattr(self, "mock_agents", False):
+            return None  # sample results must not update shared playbooks or rules
         try:
             from arc import meta_learner
 
             diag = getattr(self, "_last_diagnosis", None) or {}
             all_vs = [r for r in self.read("gate") if r.get("kind") == "gate_verdict"]
+            integ = integ or {}
+            accepted = (integ.get("verdict") in (None, "confirmed", "neutral")
+                        and not integ.get("blocked") and integ.get("accepted") is not False)
+            merged = set(integ.get("merged") or []) if accepted else set()
+            states = self.lever_states()
+            outcomes = []
+            # A repaired lever may have several gate records; integrate() takes the last confirmation.
+            winners = {v["lever"]: v for v in verdicts if v.get("verdict") == "confirmed" and v.get("lever") in merged}
+            for v in verdicts:
+                name = v.get("lever")
+                if v.get("verdict") == "valley_staged":
+                    outcomes.append({**v, "playbook_id": None})  # still in progress, not a loss
+                elif (name not in winners and meta_learner.speed_regression(v)
+                      and not states.get(name, {}).get("review_fix")):
+                    outcomes.append(v)
+            outcomes.extend(winners.values())
             rep = meta_learner.retrospect_round(
                 rid=self.rid,
                 round_no=getattr(self, "round_no", 0),
                 diagnosis=diag,
-                verdicts=verdicts,
+                verdicts=outcomes,
                 all_gate_verdicts=all_vs,
             )
             if rep.get("actions"):
@@ -5478,12 +5722,16 @@ class Orchestrator:
             if not (self.spec.origin and self.spec.origin.parent_commit):
                 self.tune("initial")  # a run whose winner phase predates the config search tunes before any lane starts
         except Halt as h:
-            if h.kind == "stopped":
+            if h.kind in ("stopped", "rollback_failed"):
                 raise
             return self.finish(self.stop_verdict(accounting.open_gaps(self.latest_rows()), [], [], halt=h))
         fresh_passes = 0
         while True:
             self.round_no += 1
+            if self.spec.max_rounds is not None and self.round_no > self.spec.max_rounds:
+                rows = self.latest_rows()
+                return self.finish(self.stop_verdict(accounting.open_gaps(rows), self.rank(rows), self.live_agents(),
+                    halt=Halt("max_rounds", f"the run's max_rounds setting ({self.spec.max_rounds}) was reached")))
             try:
                 self.guard()
                 rem_backoff = int(getattr(self, "_quota_backoff_until", 0.0) - time.time())
@@ -5497,16 +5745,18 @@ class Orchestrator:
                 self.kloop.turn()  # one round of kernel tasks from the profile; nobody asks for them
                 self.oloop.turn()  # overhead sites from the profile phase's records, proposed as levers
                 self.forge_turn()  # synthesize model/hw M1..M10 milestones & tractable cross-op fusion backlog
-                self.architect_turn()  # holistic SoL + structural diagnosis, web research, & strategic campaign planning
                 self.serve_requests()  # finish any gate/negctl already queued before a timeline/stop halt
                 self._drain_gates()
-                cleared = self.cleared()
+                cleared = self.oloop.gate(self.cleared())
                 if cleared:
                     self.log(f"round {self.round_no}: integrating {len(cleared)} newly cleared lever(s) before staffing")
-                    self.integrate(cleared, tag=f"cleared-r{self.round_no}")
+                    accepted = self.integrate(cleared, tag=f"cleared-r{self.round_no}")
+                    if accepted.get("merged"):
+                        self.meta_turn(cleared, accepted)
+                self.architect_turn()  # diagnose the baseline after any pending integrations
                 self._requeue_abandoned_review_blocked()
             except Halt as h:
-                if h.kind == "stopped":
+                if h.kind in ("stopped", "rollback_failed"):
                     raise
                 return self.finish(self.stop_verdict(accounting.open_gaps(self.latest_rows()), [], [], halt=h))
             rows = self.latest_rows()
@@ -5514,9 +5764,8 @@ class Orchestrator:
             ranked = self.steer.order(self.decider.turn(self.round_no, self.rank(rows)))  # the owner's lever order first, if they set one
             inflight = [k for k, v in self.lever_states().items() if v.get("status") in ("staffed", "testing")]
             stop = self.target_checkpoint(gaps, ranked, inflight) or self.stop_verdict(gaps, ranked, inflight)
-            capped = self.spec.max_rounds is not None and self.round_no > self.spec.max_rounds
             if stop:
-                if stop["verdict"] in ("no_open_levers", "review_blocked") and gaps and fresh_passes < 2 and not capped:
+                if stop["verdict"] in ("no_open_levers", "review_blocked") and gaps and fresh_passes < 2:
                     fresh_passes += 1
                     self.log(f"round {self.round_no}: gaps remain and no lever is open ({stop['verdict']}): fresh winner pass")
                     # its own agent each time: a round can take two fresh passes (their levers may all be in lanes
@@ -5525,10 +5774,6 @@ class Orchestrator:
                         self.round_no -= 1
                         continue
                 return self.finish(stop)
-            if capped:  # the stopping rule did not hold first: the run's own round limit ends it
-                return self.finish(self.stop_verdict(gaps, ranked, inflight, halt=Halt(
-                    "max_rounds", f"the run's max_rounds setting ({self.spec.max_rounds}) was reached: no round starts "
-                                  f"after round {self.spec.max_rounds}")))
             try:
                 self.check(self.job_cost("resin"))
                 if not self.workload_regime():
@@ -5536,7 +5781,7 @@ class Orchestrator:
                     self.round_no -= 1
                     continue  # re-rank with the regime's weights
             except Halt as h:
-                if h.kind == "stopped":
+                if h.kind in ("stopped", "rollback_failed"):
                     raise  # a user stop leaves the loop open: resume continues it
                 return self.finish(self.stop_verdict(gaps, ranked, inflight, halt=h))
             mc_env = os.environ.get("ARC_MAX_CONCURRENT", "").strip()
@@ -5555,18 +5800,20 @@ class Orchestrator:
             try:
                 verdicts = self.staff_and_gate(picks)
                 # an overhead lever also passes its site's own profile, flag off and on (stage v3) before it integrates
-                integ = self.integrate(self.oloop.gate([v for v in verdicts if v.get("verdict") == "confirmed"]) + self.cleared())
+                latest = {v["lever"]: v for v in [*self.cleared(), *verdicts]}
+                winners = [v for v in latest.values() if v.get("verdict") == "confirmed"]
+                integ = self.integrate(self.oloop.gate(winners))
                 if integ.get("merged") and (integ.get("delta_pct") or 0) >= config_search.settings()["retune_gain_pct"]:
                     self.tune(f"r{self.round_no}", "retune_budget_frac")  # a big merge moves the settings' optimum
             except Halt as h:
                 self.rec("loop", "round_done", round=self.round_no, halted=h.kind)
-                if h.kind == "stopped":
+                if h.kind in ("stopped", "rollback_failed"):
                     raise
                 return self.finish(self.stop_verdict(accounting.open_gaps(self.latest_rows()), self.rank(
                     self.latest_rows()), [], halt=h))
             if integ.get("merged"):
                 fresh_passes = 0
-            self.meta_turn(verdicts)
+            self.meta_turn(list(latest.values()), integ)
             self.rec("loop", "round_done", round=self.round_no,
                      verdicts=[{k: v.get(k) for k in ("lever", "lane", "agent", "verdict", "reason", "fidelity",
                                                      "accuracy", "perf")} for v in verdicts],
@@ -5575,99 +5822,171 @@ class Orchestrator:
             self.anchor.commit()
 
     def integrate(self, confirmed: list[dict], tag: str | None = None) -> dict:
-        """Merge every confirmed lane branch into the integration branch, gate the combination with the diagnostic
-        pass on, and make it the new baseline; revert the round's merges if the combination fails the gate."""
-        latest = {v["lever"]: v for v in confirmed}  # a lane that fixed a blocked review gated twice: the last counts
-        states = self.lever_states()  # a lever the owner vetoed never merges
-        latest = {k: v for k, v in latest.items() if (states.get(k) or {}).get("status") != "vetoed"}
+        """Gate a transaction on the integration branch. Only accepted trees become baselines."""
+        states = self.lever_states()
         ready = []
-        for v in latest.values():
+        for lever, v in {v["lever"]: v for v in confirmed}.items():
+            if v.get("verdict") != "confirmed" or states.get(lever, {}).get("status") in ("merged", "vetoed"):
+                continue
             st = review.status(self.rid, v)
             if st["clear"]:
                 ready.append(v)
             else:
-                self.set_lever(v["lever"], "review_blocked", owner=v.get("agent"), evidence=self._blocked_text(st),
+                self.set_lever(lever, "review_blocked", owner=v.get("agent"), evidence=self._blocked_text(st),
                                branch=v.get("branch"), commit=v.get("commit"))
-        if ready:  # `merge-r<n>`: the owner may hold levers back
+        ready.sort(key=lambda v: (v.get("perf") or {}).get("delta_pct") or 0, reverse=True)
+        if ready:
             ready = self.steer.propose_merge(self.round_no, ready, **({"pid": f"merge-{tag}"} if tag else {}))
-        confirmed = ready
-        if not confirmed:
+        if not ready:
             return {"merged": [], "conflicts": [], "verdict": "nothing to integrate"}
-        integ, branch = self.integration()
-        merged, conflicts, merges = [], [], []
         self.guard()
-        # write-ahead: a round's merges are on record before they exist, so a halt or a crash before its gate can
-        # always be undone (abort_integration now, recover_integration on resume): no merge stays ungated
+        integ, branch = self.integration()
         base_head = agents.head(integ)
-        self.rec("loop", "integration_started", round=self.round_no, base=base_head,
-                 levers=[v["lever"] for v in confirmed])
-        for v in confirmed:
-            pre_head = agents.head(integ)
-            m = agents.merge(integ, v["commit"])  # the gated, reviewed commit, not whatever the branch holds now
-            if m["ok"]:
-                if m["commit"] == pre_head:  # already an ancestor (no-op merge): never record or revert pre_head
-                    continue
-                merged.append(v["lever"])
-                merges.append(m["commit"])
-                self.rec("loop", "integration_merge", round=self.round_no, lever=v["lever"], commit=m["commit"])
-            else:
-                conflicts.append({"lever": v["lever"], "files": m.get("conflicts")})
-                self.set_lever(v["lever"], "confirmed", evidence=f"confirmed alone; merge conflict on "
-                                                                 f"{m.get('conflicts')}: needs an integration agent")
-        self.steer.acted(f"merge-{tag}" if tag else f"merge-r{self.round_no}", f"merged {len(merged)} lever(s), {len(conflicts)} conflict(s)")
-        if not merged:
-            self.rec("loop", "integration_empty", round=self.round_no, conflicts=conflicts)
-            return {"branch": branch, "merged": [], "conflicts": conflicts, "verdict": "conflicts only"}
+        base_tree = agents.tree(integ, base_head)
+        self.rec("loop", "integration_started", round=self.round_no, base=base_head, base_tree=base_tree,
+                 levers=[v["lever"] for v in ready])
+        merged, merges, conflicts = [], [], []
+        proposal = f"merge-{tag}" if tag else f"merge-r{self.round_no}"
         tag = tag or f"integration-r{self.round_no}"
         try:
-            res = self._reuse_integration_result(integ, tag)
-            if (
-                res is None
-                and os.environ.get("ARC_SKIP_SINGLE_MERGE_REEVAL", "").strip() == "1"
-                and len(merged) == 1
-                and len(confirmed) == 1
-                and confirmed[0].get("request")
-                and self._is_ancestor(base_head, confirmed[0].get("commit"))
-            ):
-                gate_p = self.dir / "jobs" / str(confirmed[0]["request"]) / "result.json"
-                if gate_p.is_file():
-                    cand_res = json.loads(gate_p.read_text())
-                    if not cand_res.get("error") and (cand_res.get("points") or []):
-                        res = cand_res
-                        self.log(f"skipping single-winner merge re-eval; reusing gate result {confirmed[0]['request']}")
-            if res is None:
-                res = self.engine_job(integ, tag=tag, diagnostic=True)
-            v = self.judge(res) if not res.get("error") else {"verdict": "failed", "reason": res["error"][:400]}
-            self.quality_alert(tag, v.get("alerts") or [], v["verdict"])
-        except BaseException as e:  # a stop, the budget, a yield, a crash: the combination was never gated
-            self.abort_integration(integ, merges, merged, f"{type(e).__name__}: {e}"[:300])
+            for candidate in ready:
+                before = agents.head(integ)
+                m = agents.merge(integ, candidate["commit"])
+                lever = candidate["lever"]
+                if not m["ok"]:
+                    conflicts.append({"lever": lever, "files": m.get("conflicts")})
+                    self.set_lever(lever, "confirmed", evidence=f"confirmed alone; merge conflict on {m.get('conflicts')}")
+                elif m["commit"] != before:
+                    merged.append(lever)
+                    merges.append(m["commit"])
+                    self.rec("loop", "integration_merge", round=self.round_no, lever=lever, commit=m["commit"])
+            self.steer.acted(proposal, f"merged {len(merged)} lever(s), {len(conflicts)} conflict(s)")
+            if not merged:
+                self.rec("loop", "integration_empty", round=self.round_no, conflicts=conflicts)
+                return {"branch": branch, "merged": [], "conflicts": conflicts,
+                        "verdict": "conflicts only" if conflicts else "nothing to integrate"}
+            commit = agents.head(integ)
+            res = self._integration_measurement(integ, tag, base_head, ready)
+            v, res = self._integration_judge(res, tag, integ)
+            delta = (v.get("perf") or {}).get("delta_pct") or 0
+            accept = not v.get("blocked") and (v["verdict"] == "confirmed" or (v["verdict"] == "neutral" and delta > 0))
+            if accept and self.spec.integration_confirm_repeats > 1:
+                accept = delta > 0 and self._confirm_integration(integ, base_head, tag, res, v)
+            if not accept and v["verdict"] in ("neutral", "confirmed"):
+                reason = v.get("confirmation_error") or f"no positive integration gain ({delta:+.2f}%)"
+                v.update(verdict="rejected", reason=reason)
+            self.rec("gate", "gate_verdict", request=tag, agent="orchestrator", lane="integration",
+                     lever=f"integration of round {self.round_no}: " + "; ".join(merged)[:300], branch=branch,
+                     commit=commit, merged=merged if accept else [], reverted=[] if accept else merged, **v)
+            if accept:
+                # This record commits the transaction. A subsequent accounting failure must not undo it.
+                self.rec("loop", "integration", round=self.round_no, branch=branch, merged=merged,
+                         commit=commit, verdict=v["verdict"], reason=v["reason"], result=res, tag=tag)
+        except BaseException as e:
+            self.abort_integration(integ, merges, merged, f"{type(e).__name__}: {e}"[:300], base_head)
             raise
-        self.rec("gate", "gate_verdict", request=tag, agent="orchestrator", lane="integration",
-                 lever=f"integration of round {self.round_no}: " + "; ".join(merged)[:300], branch=branch,
-                 commit=agents.head(integ), merged=merged if v["verdict"] in ("confirmed", "neutral") else [],
-                 reverted=[] if v["verdict"] in ("confirmed", "neutral") else merged,
-                 **{k: v.get(k) for k in ("verdict", "reason", "rule", "fidelity", "accuracy", "perf", "slo", "reliability", "alerts",
-                                          "broken", "points")})
-        if v["verdict"] in ("confirmed", "neutral"):
-            for lv in merged:
-                self.set_lever(lv, "merged", evidence=f"merged into {branch} in round {self.round_no} "
-                                                      f"({agents.head(integ)[:8]}): {v['reason'][:200]}",
-                               merged_round=self.round_no, merged_commit=agents.head(integ))
-            self.rec("loop", "integration", round=self.round_no, branch=branch, merged=merged,
-                     commit=agents.head(integ), verdict=v["verdict"], reason=v["reason"], result=res)
+        result = {"branch": branch, "merged": merged if accept else [], "conflicts": conflicts,
+                  "verdict": v["verdict"], "reason": v["reason"]}
+        if accept:
+            for lever in merged:
+                self.set_lever(lever, "merged", evidence=f"merged into {branch} in round {self.round_no} "
+                               f"({commit[:8]}): {v['reason'][:200]}", merged_round=self.round_no, merged_commit=commit)
             self.record_points(res, role="ours", round_no=self.round_no, tag=tag)
             self.account(res, round_no=self.round_no, tag=tag)
-            return {"branch": branch, "merged": merged, "conflicts": conflicts, "verdict": v["verdict"],
-                    "reason": v["reason"], "commit": agents.head(integ),
-                    "delta_pct": (v.get("perf") or {}).get("delta_pct")}
-        for c in reversed(merges):
-            agents.revert_merge(integ, c)
-        for lv in merged:
-            self.set_lever(lv, "failed", evidence=f"passed alone, failed integrated: {v['reason']}")
-        self.rec("loop", "integration", round=self.round_no, branch=branch, merged=[], reverted=merged,
-                 verdict=v["verdict"], reason=v["reason"])
-        return {"branch": branch, "merged": [], "reverted": merged, "conflicts": conflicts, "verdict": v["verdict"],
-                "reason": v["reason"]}
+            return {**result, "commit": commit, "delta_pct": v.get("paired_delta_pct", delta)}
+
+        restored = self._rollback_integration(integ, merges, base_head)
+        self.rec("loop", "integration", round=self.round_no, reverted=merged, **restored, **result)
+        if len(merged) > 1:
+            # Only retry the best successfully merged change. A conflict is not a winner.
+            best = next(c for c in ready if c["lever"] == merged[0])
+            for lever in merged[1:]:
+                self.set_lever(lever, "proposed", evidence="combination failed; retest on the next baseline")
+            retried = self.integrate([best], tag=f"{tag}-single")
+            return {**retried, "conflicts": conflicts + retried["conflicts"], "combination_reverted": merged}
+        self.set_lever(merged[0], "failed", evidence=f"passed alone, failed integrated: {v['reason']}")
+        return {**result, "reverted": merged}
+
+    def _integration_judge(self, res: dict, tag: str, src: Path) -> tuple[dict, dict]:
+        if res.get("error"):
+            return {"verdict": "failed", "reason": str(res["error"])[:400]}, res
+        if self.spec.fidelity.accuracy_escalate_n:
+            v, res = self._judge_gate_accuracy({"request": tag, "lane": "integration"}, src, res, None)
+        else:
+            v = self.judge(res)
+        self.quality_alert(tag, v.get("alerts") or [], v["verdict"])
+        return v, res
+
+    def _complete_load(self, res: dict) -> bool:
+        pts = res.get("points") or []
+        conc = self.spec.workload.conc
+        return (not res.get("error") and bool(pts) and len(pts) == len(conc)
+                and all(isinstance(p, dict) and p.get("valid") is True and p.get("conc") in conc for p in pts)
+                and sorted(p["conc"] for p in pts) == sorted(conc))
+
+    def _integration_measurement(self, integ: Path, tag: str, base: str, ready: list[dict]) -> dict:
+        saved = self._reuse_integration_result(integ, tag)
+        if saved is not None:
+            return saved
+        first = ready[0]
+        if (os.environ.get("ARC_SKIP_SINGLE_MERGE_REEVAL", "").strip() == "1" and len(ready) == 1
+                and first.get("request") and self._is_ancestor(base, first["commit"])
+                and agents.tree(integ) == agents.tree(integ, first["commit"])):
+            path = self.dir / "jobs" / first["request"] / "result.json"
+            try:
+                saved = json.loads(path.read_text())
+            except (OSError, ValueError):
+                saved = None
+            if (isinstance(saved, dict) and self._complete_load(saved)
+                    and ((saved.get("code") or {}).get("engine") or {}).get("commit") in (None, first["commit"])):
+                self.log(f"reusing single-winner gate {first['request']} for {tag}")
+                return saved
+        return self.engine_job(integ, tag=tag, diagnostic=True)
+
+    def _confirm_integration(self, integ: Path, base: str, tag: str, first: dict, verdict: dict) -> bool:
+        """Pair the original baseline and candidate with fresh, interleaved controls and candidates."""
+        def score(result):
+            pts = {p["conc"]: p.get("p90_intvty") for p in result.get("points") or [] if p.get("valid") is not False}
+            values = [pts.get(c) for c in self.spec.workload.conc]
+            if not values or not all(x and x > 0 and math.isfinite(x) for x in values):
+                return None
+            return _geomean(values)
+
+        def summary(name, measurement, check):
+            return {"tag": name, "score": score(measurement), **{k: check.get(k) for k in
+                    ("verdict", "blocked", "reason", "accuracy", "slo", "reliability", "perf",
+                     "escalated", "accuracy_stage1", "accuracy_stage2")}}
+
+        cand = [summary(tag, first, verdict)]
+        controls = []
+        old = score(self.baseline())
+        verdict.update(confirm_runs=cand, base_confirm=controls, baseline_score=old, paired_delta_pct=None)
+        if not old or not cand[0]["score"]:
+            verdict["confirmation_error"] = "incomplete initial pair"
+            return False
+        with self._git_lock:
+            wt, _ = agents.worktree(self.rid, f"confirm-base-{base[:16]}", base, sparse=self.sparse)
+        try:
+            if agents.head(wt) != base:
+                raise RuntimeError("confirmation baseline worktree is stale")
+            for i in range(1, self.spec.integration_confirm_repeats):
+                for src, name, runs in ((wt, f"{tag}-base-c{i}", controls), (integ, f"{tag}-confirm-c{i + 1}", cand)):
+                    measured = self.engine_job(src, tag=name, diagnostic=True)
+                    check, measured = self._integration_judge(measured, name, src)
+                    runs.append(summary(name, measured, check))
+                    if (not runs[-1]["score"] or check.get("blocked") or check["verdict"] == "failed"
+                            or (check.get("perf") or {}).get("ttft_regression")):
+                        verdict["confirmation_error"] = f"{name} failed confirmation: {check['reason']}"
+                        return False
+        finally:
+            with self._git_lock:
+                agents.remove_worktree(wt)
+        gain = (_geomean([r["score"] for r in cand]) / _geomean([old, *(r["score"] for r in controls)]) - 1) * 100
+        verdict["paired_delta_pct"] = gain
+        if gain <= 0:
+            verdict["confirmation_error"] = f"paired integration gain {gain:+.2f}% is not positive"
+            return False
+        return True
 
     def _reuse_integration_result(self, integ: Path, tag: str) -> dict | None:
         """Crash-resume zero-waste reuse: if a detached integration job for `tag` already wrote a clean,
@@ -5680,10 +5999,7 @@ class Orchestrator:
             return None
         try:
             cand_res = json.loads(saved_p.read_text())
-            if cand_res.get("error"):
-                return None
-            pts = cand_res.get("points") or []
-            if not pts or len(pts) < len(self.spec.workload.conc) or not all(p.get("valid") is not False for p in pts):
+            if not isinstance(cand_res, dict) or not self._complete_load(cand_res):
                 return None
             eng_commit = (((cand_res.get("code") or {}).get("engine") or {}).get("commit"))
             head_commit = agents.head(integ)
@@ -5705,22 +6021,37 @@ class Orchestrator:
             return None
         return None
 
-    def abort_integration(self, integ: Path, merges: list[str], merged: list[str], why: str) -> None:
-        """A round's merges whose integration gate did not finish are reverted (git revert, history kept) and their
-        levers go back to confirmed: they integrate again in a later round, unless the owner vetoes them now."""
+    def _rollback_integration(self, integ: Path, merges: list[str], base: str) -> dict:
+        """Prefer history-preserving reverts; never close an unverified rollback."""
         reverted, failed = [], []
-        for c in reversed(merges):
-            r = agents.revert_merge(integ, c)
-            (reverted if r["ok"] else failed).append(c if r["ok"] else f"{c}: {r.get('error')}")
+        try:
+            expected = agents.tree(integ, base)
+            for commit in reversed(merges):
+                r = agents.revert_merge(integ, commit)
+                if not r["ok"]:
+                    failed.append(f"{commit}: {r.get('error')}")
+                    break
+                reverted.append(commit)
+            reset = bool(failed) or agents.tree(integ) != expected
+            if reset:
+                agents._git("reset", "--hard", base, cwd=integ)
+            if agents.tree(integ) != expected:
+                raise RuntimeError(f"HEAD does not match base tree {expected}")
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            why = f"integration rollback could not restore {base}: {exc}"
+            self.rec("alerts", "rollback_failed", level="critical", summary=why, base=base)
+            raise Halt("rollback_failed", why) from exc
+        return {"revert_commits": reverted, "revert_failed": failed, "hard_reset": reset, "restored_tree": expected}
+
+    def abort_integration(self, integ: Path, merges: list[str], merged: list[str], why: str, base: str) -> None:
+        restored = self._rollback_integration(integ, merges, base)
         states = self.lever_states()
         for lv in merged:
-            if (states.get(lv) or {}).get("status") != "vetoed":
-                self.set_lever(lv, "confirmed", evidence=f"its merge in round {self.round_no} was reverted: the "
-                                                         f"integration gate did not finish ({why})")
-        self.rec("loop", "integration_aborted", round=self.round_no, reverted=merged, revert_commits=reverted,
-                 revert_failed=failed, head=agents.head(integ), why=why,
-                 summary=f"round {self.round_no}: {len(merged)} merge(s) reverted before their integration gate "
-                         f"finished ({why})" + (f"; {len(failed)} revert(s) FAILED" if failed else ""))
+            if states.get(lv, {}).get("status") not in ("merged", "vetoed"):
+                self.set_lever(lv, "confirmed", evidence=f"its merge in round {self.round_no} was reverted: {why}")
+        self.rec("loop", "integration_aborted", round=self.round_no, base=base, reverted=merged, **restored,
+                 head=agents.head(integ), why=why,
+                 summary=f"round {self.round_no}: {len(merged)} merge(s) reverted before their gate finished ({why})")
 
     def recover_integration(self) -> None:
         """On resume: a round whose integration started but never closed (the orchestrator was killed mid-gate) has
@@ -5732,15 +6063,23 @@ class Orchestrator:
         i = starts[-1]
         rnd = loop[i].get("round")
         after = loop[i + 1:]
-        if any(r.get("kind") in ("integration", "integration_aborted", "integration_empty") and r.get("round") == rnd
-               for r in after):
+        closed = next((r for r in after if r.get("kind") in ("integration", "integration_aborted", "integration_empty")
+                       and r.get("round") == rnd), None)
+        if closed:
+            # The loop row commits the transaction before lever-status projections are written.
+            if closed.get("merged"):
+                states = self.lever_states()
+                for lever in closed["merged"]:
+                    if states.get(lever, {}).get("status") not in ("merged", "vetoed"):
+                        self.set_lever(lever, "merged", merged_round=rnd, merged_commit=closed["commit"],
+                                       evidence="restored from accepted integration on resume")
             return
         merges = [r for r in after if r.get("kind") == "integration_merge" and r.get("round") == rnd]
         integ, _ = self.integration()
         keep, self.round_no = getattr(self, "round_no", 0), rnd
         try:
             self.abort_integration(integ, [m["commit"] for m in merges], [m["lever"] for m in merges],
-                                   "the orchestrator stopped during the round's integration gate (found on resume)")
+                                   "the orchestrator stopped during the round's integration gate (found on resume)", loop[i]["base"])
         finally:
             self.round_no = keep
 
@@ -5799,6 +6138,9 @@ class Orchestrator:
         self.kloop.record_conditions()  # a blind test's conditions and criterion, before any author round
         self.v2_traffic()
         while self.kloop.more():
+            if self.spec.max_rounds is not None and self.round_no >= self.spec.max_rounds:
+                return self.finish({"verdict": "max_rounds", "reason": f"max_rounds ({self.spec.max_rounds}) reached",
+                                    "open_gaps": [], "open_levers": 0})
             self.round_no += 1
             try:
                 self.guard()
@@ -6675,6 +7017,8 @@ class Orchestrator:
             ledger.append(self.rid, "control", {"kind": "run_ledger_tampered", "summary": str(e)[:600]})
             print(f"ledger tampered: {e}", file=sys.stderr)
             return 1
+        if not any(r.get("kind") == "run_created" for r in self.read("control")):
+            self.rec("control", "run_created", created=self.created, model=self.spec.model)
         self.rec("control", "orchestrator_start", pid=os.getpid(), dry=self.dry, anchor=how, scope=runs.own_scope())
         self.current = None
         self.look_for_jobs()

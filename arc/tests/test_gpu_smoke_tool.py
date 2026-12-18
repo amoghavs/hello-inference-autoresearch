@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -297,11 +298,12 @@ def clone(tmp_path_factory) -> Path:
     tmp = tmp_path_factory.mktemp("smoke")
     c = tmp / "repo"
     subprocess.run(["git", "clone", "-q", "--shared", str(REPO), str(c)], check=True)
-    for rel in ("arc", "web", "infra"):  # the working tree's current code, committed or not
-        subprocess.run(["cp", "-r", str(REPO / rel), str(c)], check=True)
+    for rel in ("arc", "app", "infra"):  # the working tree's current code, committed or not
+        shutil.copytree(REPO / rel, c / rel, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("logs", "__pycache__", "node_modules"))
     # no _guard(c): the checkout has the real one, and the orchestrator uses it at start
     git = ["git", "-C", str(c), "-c", "user.name=ci", "-c", "user.email=ci@localhost"]
-    subprocess.run([*git, "add", "-A", "arc", "web", "infra"], check=True)
+    subprocess.run([*git, "add", "-A", "arc", "app", "infra"], check=True)
     subprocess.run([*git, "commit", "-qm", "ci snapshot", "--allow-empty"], check=True)
     return c
 

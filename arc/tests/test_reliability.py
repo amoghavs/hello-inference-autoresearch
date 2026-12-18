@@ -259,7 +259,7 @@ def test_an_engine_failure_a_timeout_or_an_unknown_one_is_never_retried(modal, o
 
 def _judge(monkeypatch, res: dict) -> dict:
     o = object.__new__(om.Orchestrator)
-    o.spec = RunSpec(model="m/M")
+    o.spec = RunSpec(model="m/M", workload={"conc": [4]})
     base = {"fidelity": {"kl_k3_mean": 1e-7}, "points": [{"conc": 4, "p90_intvty": 100.0, "p90_ttft": 1.0}]}
     monkeypatch.setattr(o, "baseline", lambda: base, raising=False)
     score = {"accuracy": {"eval": "gsm8k", "acc": 0.95, "n": 1319}}  # the same on both sides: quality is not the subject

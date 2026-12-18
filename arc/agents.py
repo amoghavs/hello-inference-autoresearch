@@ -477,10 +477,16 @@ def _reverted(into: Path, branch: str) -> str | None:
     return undo
 
 
+def tree(into: Path, commit: str = "HEAD") -> str:
+    return _git("rev-parse", "--verify", f"{commit}^{{tree}}", cwd=into)
+
+
 def revert_merge(into: Path, commit: str) -> dict:
     """Revert a merge, or a revert of one (history kept)."""
     main = ["-m", "1"] if len(_git("rev-list", "--parents", "-n", "1", commit, cwd=into).split()) > 2 else []
     p = subprocess.run(["git", "revert", "--no-edit", *main, commit], cwd=str(into), capture_output=True, text=True)
+    if p.returncode:
+        subprocess.run(["git", "revert", "--abort"], cwd=str(into), capture_output=True)
     return {"ok": p.returncode == 0, "commit": head(into) if p.returncode == 0 else None, "error": p.stderr[-300:]}
 
 

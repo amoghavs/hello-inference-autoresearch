@@ -198,6 +198,9 @@ def replay_regression_gate(rule_id: str, proposed_value: Any) -> dict[str, Any]:
     (e.g., never re-enabling eager mixed_steps without captured graphs, never lowering chunk below 4096 on
     DeepSeek, never disabling bit-exact CUDA graph checks).
     """
+    if rule_id not in {"allow_ordered_streamk_without_batch_invariant",
+                       "forbid_eager_mixed_steps_without_captured_graphs", "min_prefill_chunk_floor"}:
+        return {"passed": False, "reason": "no_evaluator", "kb_records_replayed": 0, "conflicts": []}
     findings = kb_store.load(include_store=True)
     conflicts: list[dict[str, str]] = []
     checked = 0

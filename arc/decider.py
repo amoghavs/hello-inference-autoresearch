@@ -97,7 +97,8 @@ class Decider:
         for x in ranked:
             st = states.get(x["lever"]) or {}
             t = st.get("approach") or kernel_groups.approach_of({**st, "lever": x["lever"], "lane": x.get("lane")}) or "kernel"
-            hi = float(x.get("expected_gain_pct") or 0.0) / max(0.05, x.get("kb_prior") or 1.0)
+            # History supplies the odds below. Never undo a prior by dividing a rounded or capped gain.
+            hi = float(x.get("raw_gain_pct", x.get("expected_gain_pct")) or 0.0)
             o = od.get(t, 0.5)
             out.append(decide.Candidate(
                 id=f"lever:{x['lever']}", type=t, title=x["lever"], gain_pct=hi * o, low_pct=0.0, high_pct=hi, band_pct=100 * (1 - o),

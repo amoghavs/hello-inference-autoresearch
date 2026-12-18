@@ -118,9 +118,10 @@ def test_the_bursty_trace_is_what_the_gpu_check_needs():
     assert (s["rows"], s["sessions"], s["span_s"], s["peak_rps"]) == (400, 400, 279.75, 4.0)
 
 
-def test_reuse_keys_of_earlier_workloads_are_unchanged():
-    """Fields added here leave the calibration key alone at their defaults, so measured bars stay reusable."""
+def test_reuse_keys_of_earlier_workloads_are_unchanged(monkeypatch, tmp_path):
+    """Pin the workload projection, but never accept a key missing execution identity."""
     from arc import reuse
+    monkeypatch.delenv("ARC_JOB_MODULE", raising=False)
     want = ("9eb7c47facc10a253bb759c16d2071ff9649a38f22691ce793e9a6e266caae4a",  # computed on main, 2026-12-02
             "146d0181a76663e291db143a037b9a2576490420bece2871ab311ab2ae5b3687",
             "90947bcef3756a13de196a41638e30e9532c835ee6d9b3ffb63597f7065e4165")
@@ -130,8 +131,12 @@ def test_reuse_keys_of_earlier_workloads_are_unchanged():
                                                                   "output_length": 5}]), "conc": [4], "mode": "fast"}),
                       want):
         spec = RunSpec.model_validate({"model": "openai/gpt-oss-20b", "workload": w})
-        k = reuse.key("calibration", spec, "r", "img@sha256:" + "f" * 64, Path("."), {}, [], 131072)
-        assert reuse.key_sha(k) == sha
+        k = reuse.key("calibration", spec, "r", "img@sha256:" + "f" * 64, tmp_path, {}, [], 131072)
+        assert k["reference"] == "vllm" and k["runner_module"] == "infra.launcher.job"
+        assert k["setting"] is None and len(k["engine_config_sha256"]) == 64
+        identity = {"reference", "runner_module", "setting", "engine_config_sha256"}
+        assert reuse.key_sha({field: value for field, value in k.items() if field not in identity}) == sha
+        assert reuse.key_sha(k) != sha
 
 
 def test_a_trace_at_concurrency_ignores_its_timestamps_by_choice():

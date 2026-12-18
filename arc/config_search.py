@@ -10,9 +10,12 @@ GPUs. Operator settings (state/operator.json, key "config_search") override ever
 """
 from __future__ import annotations
 
+import importlib
 import json
 import math
+import os
 from dataclasses import dataclass
+from statistics import fmean
 from typing import Callable
 
 from arc import canonical, ledger
@@ -108,11 +111,23 @@ def space(knobs: tuple[Knob, ...], lane_on: Callable[[str], bool], fidelity_gate
     return out, refused
 
 
-def incumbent(knobs: list[Knob], engine_cfg: dict) -> dict:
-    """The configuration the engine runs now: the values in `engine_cfg` (the last measurement's and arc_engine.json's;
-    env knobs under "env"), else the knobs' defaults."""
-    env = engine_cfg.get("env") or {}
-    return {k.name: (env if k.where == "env" else engine_cfg).get(k.name, k.default) for k in knobs}
+def job_hook(name: str) -> Callable | None:
+    module = os.environ.get("ARC_JOB_MODULE", "").strip()
+    return getattr(importlib.import_module(module), name, None) if module else None
+
+
+def upstream_view(cfg: dict) -> dict:
+    """Expose the worker's knob names without dropping non-knob settings or the environment."""
+    view = job_hook("upstream_knob_view")
+    return {**cfg, **view(dict(cfg))} if view and cfg else cfg
+
+
+def incumbent(knobs: list[Knob], engine_cfg: dict, own: dict | None = None) -> dict:
+    """Resolve each layer before overlaying the checkout, even if the two use different spellings."""
+    ran, own = upstream_view(engine_cfg), upstream_view(own or {})
+    env = {**(ran.get("env") or {}), **(own.get("env") or {})}
+    cfg = {**ran, **own}
+    return {k.name: (env if k.where == "env" else cfg).get(k.name, k.default) for k in knobs}
 
 
 def overrides(knobs: list[Knob], cfg: dict) -> tuple[dict, dict]:
@@ -149,6 +164,11 @@ def score_points(points: list[dict]) -> tuple[float | None, float | None]:
     return gm([p.get("p90_intvty") for p in points]), gm([p.get("p90_ttft") for p in points])
 
 
+def _mean_ttft(points: list[dict]) -> float | None:
+    values = [p["ttft"] for p in points if p.get("ttft") is not None]
+    return fmean(values) if values else None
+
+
 def _key(cfg: dict) -> str:
     return json.dumps(cfg, sort_keys=True, default=str)
 
@@ -167,6 +187,7 @@ class Search:
         self.knobs, self.inc, self.measure, self.cost = knobs, dict(inc), measure, cost
         self.budget, self.spent, self.s = float(budget_usd), 0.0, cfg or settings()
         self.points: list[dict] = []
+        self.failed: set[str] = set()  # failed screens cannot return as a speed-only fallback or a pruned subset
         self.prev: dict | None = None
         self.single: dict[str, float] = {}  # setting -> its own gain on the first rung (the weakest is checked first)
         self.dropped: list[dict] = []  # settings left out of a combination: their gain in it was inside the noise
@@ -204,61 +225,71 @@ class Search:
         spread = 100 * (max(scores) - min(scores)) / mean if len(scores) > 1 and mean else 0.0
         return max(float(self.s["min_gain_pct"]), spread)
 
+    def ttft_regressed(self, ttft: float | None, base: float | None) -> bool:
+        from arc.orchestrator import TTFT_NOISE_FLOOR_S
+        return (base is not None and ttft is not None
+                and ttft > max(float(self.s["ttft_slack"]) * base, base + TTFT_NOISE_FLOOR_S))
+
     def gain(self, p: dict, inc_score: float, inc_ttft: float | None) -> float | None:
         """Percent over the incumbent, or None when the point failed or its TTFT broke the judge's limit."""
-        if p is None or p["error"] or not p["score"]:
-            return None
-        if inc_ttft and p["ttft"] and p["ttft"] > float(self.s["ttft_slack"]) * inc_ttft:
+        if p is None or p["error"] or not p["score"] or self.ttft_regressed(p["ttft"], inc_ttft):
             return None
         return 100 * (p["score"] / inc_score - 1)
+
+    def reserve(self, cfg: dict, dur: float, repeats: int) -> float:
+        """Hold back confirmation at the duration actually reached, including any speed-only fallback."""
+        speed = self.speed_only(cfg)
+        finalists = [self.inc, cfg] + ([speed] if speed not in (self.inc, cfg) else [])
+        checks = self.checks(cfg) if len(changed(cfg, self.inc)) > 1 else 0
+        return repeats * (sum(self.cost(None, c, dur) for c in finalists) + checks * self.cost(None, self.inc, dur))
 
     def run(self) -> dict:
         s, eta, R = self.s, max(2, int(self.s["eta"])), max(2, int(self.s["repeats"]))
         dur, rungs = float(s["rung0_s"]), max(1, int(s["max_rungs"]))
-        # the confirmation's cost is held back from the screening: the incumbent and up to two finalists, R times each
-        finals = 3 if any(k.numerics for k in self.knobs) else 2
-        reserve = finals * R * self.cost(None, self.inc, dur * eta ** (rungs - 1))
         cands, alive = neighbours(self.knobs, self.inc), []
         if not cands:
             return self.result(None, None, "nothing to search", None)
+        reserve = self.reserve(cands[0], dur, R)
         if not self.fits([self.inc] * R + cands[:1], dur, reserve):  # spend nothing on a search that cannot finish
             need = sum(self.cost(None, c, dur) for c in [self.inc] * R + cands[:1]) + reserve
             return self.result(None, None, f"budget: the smallest search needs ~${need:.2f}, "
                                            f"${self.budget:.2f} is available", None)
-        inc = [p for p in (self.point(self.inc, dur, 0) for _ in range(R)) if p and p["score"]]
-        if len(inc) < 2:
+        inc = [p for p in (self.point(self.inc, dur, 0) for _ in range(R)) if p and not p["error"] and p["score"]]
+        if len(inc) != R:
             return self.result(None, None, self.stop or "the incumbent did not measure", None)
         band = self.band([p["score"] for p in inc])
-        inc_score = sum(p["score"] for p in inc) / len(inc)
-        inc_ttft = next((p["ttft"] for p in inc if p["ttft"]), None)
+        inc_score = fmean(p["score"] for p in inc)
+        inc_ttft = _mean_ttft(inc)
         for rung in range(rungs):
-            if rung:  # a longer rung: the incumbent measured again at the same duration as its candidates
-                dur *= eta
-                p = self.point(self.inc, dur, rung) if self.fits([self.inc], dur, reserve) else None
-                if p is None or not p["score"]:
-                    self.stop = self.stop or "budget"
+            if rung:
+                # Advance only if the entire next rung and its confirmation fit. Otherwise confirm at this duration.
+                longer = dur * eta
+                reserve = max(self.reserve(c, longer, R) for c in cands)
+                if not self.fits([self.inc] + cands, longer, reserve):
+                    self.stop = "budget"
                     break
+                dur = longer
+                p = self.point(self.inc, dur, rung)
+                if not p or p["error"] or not p["score"]:
+                    return self.result(None, None, self.stop or "the incumbent did not measure", band)
                 inc_score, inc_ttft = p["score"], p["ttft"] or inc_ttft
             measured = []
             for c in cands:
+                reserve = max(reserve, self.reserve(c, dur, R))
                 if not self.fits([c], dur, reserve):
                     self.stop = "budget"
                     break
                 g = self.gain(self.point(c, dur, rung), inc_score, inc_ttft)
-                if g is not None:
+                if g is None:
+                    self.failed.add(_key(c))
+                else:
                     measured.append((g, c))
             if rung == 0 and not self.stop:  # each setting's best value above the noise, combined: one more candidate
                 combo = self.combine(measured, band)
-                # held back too: leaving out each of its settings, and each of its speed-only part's, R times
-                need = self.checks(combo) * R * self.cost(None, self.inc, float(s["rung0_s"]) * eta ** (rungs - 1)) \
-                    if combo else 0.0
-                if combo and self.fits([combo], dur, reserve + need):
-                    reserve += need
+                if combo and self.fits([combo], dur, max(reserve, self.reserve(combo, dur, R))):
                     g = self.gain(self.point(combo, dur, rung), inc_score, inc_ttft)
                     if g is not None:
                         measured.append((g, combo))
-            if not measured and alive:  # the budget ended this rung before it measured anything: keep the last one
-                break
             above = sorted((m for m in measured if m[0] > band), key=lambda m: -m[0])
             alive = above[:max(1, math.ceil(len(above) / eta))]
             if not alive:
@@ -294,8 +325,8 @@ class Search:
         """A combination's settings must each earn their place: it is measured again without each one (weakest first),
         and a setting whose removal costs no more than the noise is left out, after which the rest are checked again
         against what remains. The whole combination's gain says nothing about its weakest part, and two settings can
-        share one gain. Returns the configuration and its measurements, or None when the check could not finish:
-        nothing unproven is adopted."""
+        share one gain. On budget exhaustion keep the last validated configuration, never a partial check. A failed
+        measurement (as opposed to an unaffordable one) invalidates the check."""
         def mean(xs):
             return sum(p["score"] for p in xs) / len(xs)
 
@@ -306,14 +337,19 @@ class Search:
             if n is None:
                 break
             less, got, gain, noise = {**cfg, n: self.inc[n]}, [], 0.0, band
+            if _key(less) in self.failed:
+                return None
             for _ in range(R):
                 p = self.point(less, dur, "check")
-                if p is None or p["error"] or not p["score"]:
+                if p is None:
+                    self.stop = "budget: kept the last validated configuration during pruning"
+                    return cfg, ps
+                if p["error"] or not p["score"]:
                     return None
                 got.append(p)
                 gain = 100 * (mean(ps) / mean(got) - 1)
                 noise = max(band, self.band([x["score"] for x in ps]), self.band([x["score"] for x in got]))
-                if gain > 2 * noise:  # the noise can take back at most one band: no more repeats needed
+                if len(got) >= 2 and gain > 2 * noise:  # one unusually slow sample cannot justify retaining a knob
                     break
             if gain > noise:
                 kept.add(n)
@@ -325,42 +361,39 @@ class Search:
 
     def confirm(self, win: dict, band: float, dur: float, R: int) -> dict:
         """The winner, and (when it changes a numerics setting) its speed-only part, against the incumbent: interleaved
-        repeats at the last duration. Adopted only when the mean gain beats the noise band, with every setting of a
-        combination shown to add more than the noise (prune)."""
+        repeats at the last duration. The mean gain must beat the noise band before pruning can try simpler settings."""
         finalists = [win]
         speed = self.speed_only(win)
-        if speed != win and changed(speed, self.inc):
+        if speed != win and changed(speed, self.inc) and _key(speed) not in self.failed:
             finalists.append(speed)
         runs: dict[str, list[dict]] = {_key(c): [] for c in [self.inc] + finalists}
         for _ in range(R):
             for c in [self.inc] + finalists:
                 p = self.point(c, dur, "confirm")
-                if p is not None and p["score"]:
+                if p is not None and not p["error"] and p["score"]:
                     runs[_key(c)].append(p)
         inc = runs[_key(self.inc)]
-        if len(inc) < 2:
-            return self.result(None, None, "budget: no confirmation", band)
+        if len(inc) != R:
+            return self.result(None, None, "incomplete incumbent confirmation", band)
         band = max(band, self.band([p["score"] for p in inc]))
-        base = sum(p["score"] for p in inc) / len(inc)
-        base_ttft = next((p["ttft"] for p in inc if p["ttft"]), None)
+        base = fmean(p["score"] for p in inc)
+        base_ttft = _mean_ttft(inc)
 
         def verdict(c: dict, ps: list[dict]) -> dict | None:
-            if len(ps) < 2 or (base_ttft and any(p["ttft"] and p["ttft"] > float(self.s["ttft_slack"]) * base_ttft
-                                                 for p in ps)):
+            if len(ps) != R or any(self.ttft_regressed(p["ttft"], base_ttft) for p in ps):
+                self.failed.add(_key(c))
                 return None
-            g = 100 * (sum(p["score"] for p in ps) / len(ps) / base - 1)
+            g = 100 * (fmean(p["score"] for p in ps) / base - 1)
             return {"cfg": c, "gain_pct": round(g, 2)} if g > band else None
 
-        ok = []
-        for c in finalists:
-            got = verdict(c, runs[_key(c)])
-            if got and len(changed(c, self.inc)) > 1:
+        ok = [verdict(c, runs[_key(c)]) for c in finalists]
+        for i, c in enumerate(finalists):
+            if ok[i] and len(changed(c, self.inc)) > 1:
                 pruned = self.prune(c, runs[_key(c)], band, dur, R)
-                got = verdict(*pruned) if pruned else None
+                ok[i] = verdict(*pruned) if pruned else None
                 if pruned is None:
                     self.stop = "a combination's settings could not all be checked" + (
                         f" ({self.stop})" if self.stop else "")
-            ok.append(got)
         win_ok = ok[0]
         speed_ok = ok[1] if len(ok) > 1 else None
         if win_ok and speed_ok and win_ok["cfg"] == speed_ok["cfg"]:  # the pruned winner has no numerics setting left

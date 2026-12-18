@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import os
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -39,6 +40,8 @@ def _ts(s: str | None) -> float | None:
 
 def billing(max_age_s: float = REFRESH_S, refresh: bool = True) -> dict:
     """{"t": fetched_at, "rows": [...], "error": str|None}; refreshes when older than max_age_s."""
+    if os.environ.get("ARC_JOB_MODULE", "").strip() or os.environ.get("ARC_OFFLINE", "").strip() == "1":
+        return {"t": 0, "rows": [], "error": None}
     CACHE.parent.mkdir(parents=True, exist_ok=True)
     try:
         cur = json.loads(CACHE.read_text())

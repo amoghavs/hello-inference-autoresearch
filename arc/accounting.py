@@ -11,7 +11,7 @@ Floors are rooflines, not guesses about software:
   collectives             all-reduce bytes per step / all-reduce bus bandwidth (0 on one GPU)
   elementwise, sampling   0: everything here is a fusion target
   host gap                0: wall - GPU busy is launch and scheduler overhead a fused, graphed, overlapped step removes
-  prefill                 max(2 x active params x tokens / BF16 GEMM peak, bytes read / bandwidth)
+  prefill                 max(2 x active params x tokens / checkpoint GEMM peak (BF16 or FP8), bytes read / bandwidth)
 Bandwidths and peaks come from arc.hwprofile: measured on these GPUs by the bring-up probe, else the datasheet, and
 every basis says which. A number nobody knows makes its floor 0, labelled as a lower bound: never a guess.
 A phase is "at floor" when its gap is within 10% of its floor (or under 2% of the regime's step floor when the floor
@@ -27,8 +27,8 @@ LOWER_BOUND = "floor 0 (a lower bound)"
 CATS = [  # (category, regex on the kernel name), first match wins
     ("collectives", r"nccl|all_?reduce|allgather|all_gather|reduce_scatter|cross_device|custom_ar|one_shot|two_shot"),
     ("moe", r"moe|expert|grouped|marlin|mxfp4|topk_gating|routing|permute|w13_kernel|w2_kernel|router_kernel|align_routes|combine_routes"),
-    ("attention", r"attn|attention|flash|mla|fmha|paged|sdpa|decode_kernel|splitkv|merge_state|cascade|qsa_|block_scores|gdn_|gated_delta|deltanet|conv_kernel|causal_conv|ssm_|mamba"),
-    ("gemm", r"gemm|matmul|cutlass|cublas|xmma|nvjet|wgmma|sm90_|sm100_|linear|bmm"),
+    ("attention", r"attn|attention|flash|mla|fmha|paged|sdpa|kv_?decode_kernel|splitkv|merge_state|cascade|qsa_|block_scores|gdn_|gated_delta|deltanet|conv_kernel|causal_conv|ssm_|mamba"),
+    ("gemm", r"gemm|matmul|cutlass|cublas|xmma|nvjet|wgmma|linear|bmm"),
     ("sampling", r"sampl|top_?k|top_?p|argmax|softmax|logit|multinomial|gumbel"),
     ("elementwise", r"norm|rope|rotary|silu|swiglu|gelu|act|add|mul|copy|cat|elementwise|vectorized|reduce|fill|index|"
                     r"embed|quant|cast|scatter|gather|hyper|mix_up|gate_mean|_down_kernel|ple_gate|sinkhorn"),
@@ -47,6 +47,21 @@ def category(name: str) -> str:
     return "other"
 
 
+def _cfg(cfg: dict) -> dict:
+    """Keep the checkpoint's quantization recipe when selecting the language model config."""
+    text = cfg.get("text_config") or cfg.get("language_config") or cfg
+    if text is not cfg and cfg.get("quantization_config"):
+        return {**text, "quantization_config": cfg["quantization_config"]}
+    return text
+
+
+def _checkpoint_config(feas: dict, cfg: dict) -> dict:
+    # Older saved text configs may predate preservation of the outer recipe.
+    text = _cfg(cfg)
+    quant = (feas.get("config") or {}).get("quantization_config")
+    return {**text, "quantization_config": quant} if quant and not text.get("quantization_config") else text
+
+
 def _moe_frac_touched(t: dict, batch: int) -> float | None:
     e = t.get("num_local_experts") or t.get("n_routed_experts") or t.get("num_experts")
     k = t.get("num_experts_per_tok") or t.get("num_experts_per_token") or t.get("experts_per_token") or t.get("moe_top_k")
@@ -62,12 +77,17 @@ def model_bytes(feas: dict, cfg_text: dict) -> dict:
     from arc.planner import model as pm
     w = (feas.get("weights_gb") or 0) * 1e9
     host = (feas.get("host_gb") or 0) * 1e9
+    cfg_text = _checkpoint_config(feas, cfg_text)
+    on_gpu = max(0.0, w - host)
     try:
         ms = pm.from_config(str(feas.get("model") or "model"), cfg_text, w or None)
-        return {"dense": ms.dense_bytes, "routed": ms.routed_bytes if ms.moe else 0.0,
-                "active_params": ms.active_params, "note": None}
+        dense, routed = ms.dense_bytes, ms.routed_bytes if ms.moe else 0.0
+        if w and host:
+            # The planner already excludes known host tables. Cap its split rather than subtracting twice.
+            routed = min(routed, on_gpu)
+            dense = min(dense, on_gpu - routed)
+        return {"dense": dense, "routed": routed, "active_params": ms.active_params, "note": None}
     except (KeyError, TypeError, ValueError, ZeroDivisionError):
-        on_gpu = max(0.0, w - host)
         if _moe_frac_touched(cfg_text, 1) is None:
             return {"dense": on_gpu, "routed": 0.0, "active_params": None, "note": None}
         return {"dense": 0.0, "routed": on_gpu, "active_params": None,
@@ -79,6 +99,7 @@ def floors(feas: dict, cfg_text: dict, gpu: str, count: int, batch: int, ctx: in
     """Floor in ms per decode step at `batch` sequences of `ctx` tokens, by phase. `hw`: arc.hwprofile.resolve(...);
     None is the datasheet's numbers, labelled."""
     hw = hw or hwprofile.resolve(gpu, count, None)
+    cfg_text = _checkpoint_config(feas, cfg_text)
     hbm = hw["hbm_tbs"]
     bw = (hbm["value"] or 0) * 1e12 * count  # aggregate: weights are split across GPUs
     mb = model_bytes(feas, cfg_text)
@@ -111,6 +132,7 @@ def account(step: dict, feas: dict, cfg_text: dict, gpu: str, count: int, hw: di
     """Rows {regime, phase, measured_ms, floor_ms, gap_ms, gap_pct, at_floor, lane, basis} for every measured regime.
     `hw`: as for floors()."""
     hw = hw or hwprofile.resolve(gpu, count, None)
+    cfg_text = _checkpoint_config(feas, cfg_text)
     rows: list[dict] = []
     for reg in step.get("regimes") or []:
         b = int(reg.get("batch") or 1)
@@ -147,20 +169,33 @@ def account(step: dict, feas: dict, cfg_text: dict, gpu: str, count: int, hw: di
         toks = int(pf.get("tokens") or 0)
         mb = model_bytes(feas, cfg_text)
         frac = _moe_frac_touched(cfg_text, toks)
-        peak, hbm = hw["bf16_tflops"], hw["hbm_tbs"]
+        quant = cfg_text.get("quantization_config") or {}
+        fmt = str(quant.get("quant_algo") or quant.get("quant_method") or
+                  cfg_text.get("torch_dtype") or cfg_text.get("dtype") or "").lower()
+        precision = "fp8" if "fp8" in fmt or "float8" in fmt else "bf16"
+        peak_key = f"{precision}_tflops"
+        peak, hbm = hw.get(peak_key) or {"value": None}, hw["hbm_tbs"]
         comp = (2 * mb["active_params"] * toks / (peak["value"] * 1e12 * count) * 1e3
                 if mb["active_params"] and peak["value"] else 0.0)
         read = mb["dense"] + mb["routed"] * (frac if frac is not None else 1.0)
         mem = read / (hbm["value"] * 1e12 * count) * 1e3 if hbm["value"] else 0.0
         f = max(comp, mem)
         m = float(pf["wall_ms"])
-        cnote = (f"compute {comp:.2f} ms at {hwprofile.cite(peak, 'bf16_tflops')}" if comp else
-                 f"compute: {LOWER_BOUND} (active parameters or BF16 peak unknown)")
+        cnote = (f"compute {comp:.2f} ms at {precision.upper()} {hwprofile.cite(peak, peak_key)}" if comp else
+                 f"compute: {LOWER_BOUND} (active parameters or {precision.upper()} peak unknown)")
         rows.append({"regime": f"prefill {toks} tok", "phase": "prefill", "measured_ms": round(m, 3),
                      "floor_ms": round(f, 3), "gap_ms": round(max(0.0, m - f), 3),
                      "gap_pct": round(100 * max(0.0, m - f) / m, 1), "at_floor": m <= 1.15 * f, "lane": "sched",
                      "basis": f"max({cnote}, weights {mem:.2f} ms over {hwprofile.cite(hbm, 'hbm_tbs')})"
                               + (f"; {mb['note']}" if mb["note"] else "")})
+    for row in rows:
+        # A negative gap beyond measurement noise indicates inconsistent attribution or a bad
+        # roofline, not a successful optimization. Keep recoverable milliseconds nonnegative.
+        floor = row["floor_ms"]
+        row["below_floor"] = floor - row["measured_ms"] > max(0.10 * floor, 0.002)
+        if row["below_floor"]:
+            row["at_floor"] = False
+            row["basis"] += "; measured below floor: check attribution and roofline inputs"
     return rows
 
 

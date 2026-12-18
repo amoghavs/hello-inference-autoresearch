@@ -39,6 +39,7 @@ def _judge(cand: dict, *, lossy: bool, lane: str | None = None, ref_acc: float |
     """The orchestrator's judge on a stub run: accepted engine BF16 at 10 ms a step, reference accuracy ref_acc."""
     o = object.__new__(Orchestrator)
     o.spec = RunSpec(model="Qwen/Qwen3.8-27B", fidelity=LOSSY if lossy else {})
+    o.spec.workload.conc = []  # this unit fixture measures decode steps only, not load points
     base = {"fidelity": {"kl_k3_mean": 2e-6}, "accuracy": {"acc": 0.80, "n": 200}, "numerics": BF16,
             "step": {"c1_itl_p50_ms": 10.0}}
     ref = {"accuracy": {"acc": ref_acc, "n": 200} if ref_acc is not None else None}
@@ -78,6 +79,7 @@ def test_kl_over_the_owners_budget_is_an_alert_and_the_score_decides():
 def test_without_a_kl_budget_a_lossy_candidates_kl_still_raises_an_alert():
     o = object.__new__(Orchestrator)
     o.spec = RunSpec(model="Qwen/Qwen3.8-27B", fidelity={"lossy": True})
+    o.spec.workload.conc = []  # step-only measurement
     o.baseline = lambda: {"fidelity": {"kl_k3_mean": 2e-6}, "numerics": BF16, "step": {"c1_itl_p50_ms": 10.0}}
     o.result = lambda name: {"reference": {"accuracy": {"acc": 0.80, "n": 200}}}.get(name)
     o.accepted_practical = lambda: None
@@ -89,6 +91,7 @@ def test_the_kl_budget_is_one_total_over_the_starting_engine_not_a_step_per_chan
     """FP8 weights already merged (KL 0.04), then an FP8 KV cache: the two share one budget."""
     o = object.__new__(Orchestrator)
     o.spec = RunSpec(model="Qwen/Qwen3.8-27B", fidelity=LOSSY)
+    o.spec.workload.conc = []  # step-only measurement
     start = {"fidelity": {"kl_k3_mean": 2e-6}, "numerics": BF16}
     accepted = {"fidelity": {"kl_k3_mean": 0.04}, "accuracy": {"acc": 0.80, "n": 200}, "numerics": FP8,
                 "step": {"c1_itl_p50_ms": 7.0}}
@@ -239,6 +242,7 @@ def _measure(model, accepted, rows) -> dict:
 def _gate(res: dict, accepted: dict, *, lossy: bool) -> dict:
     o = object.__new__(Orchestrator)
     o.spec = RunSpec(model="Qwen/Qwen3.8-27B", fidelity=LOSSY if lossy else {})
+    o.spec.workload.conc = []  # this unit fixture measures decode steps only, not load points
     o.baseline = lambda: accepted  # the accepted engine and the reference are the BF16 model itself
     o.result = lambda name: {"reference": {"accuracy": accepted["accuracy"]}}.get(name)
     o.accepted_practical = lambda: None

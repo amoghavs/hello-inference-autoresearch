@@ -93,11 +93,14 @@ def parse(text: str | None) -> dict:
     """The reviewer's verdict from its final message, under a strict schema. A missing or malformed verdict, a
     finding that isn't an object with an issue, or a severity outside the enum all count as blocking: an unreviewed
     change does not merge."""
-    blocks = re.findall(r"```json\s*(\{.*?\})\s*```", text or "", re.S)
-    for raw in reversed(blocks):
+    text = text or ""
+    decoder = json.JSONDecoder()
+    for start in reversed(list(re.finditer(r"```json\s*", text))):
         try:
-            v = json.loads(raw)
+            v, end = decoder.raw_decode(text, start.end())
         except json.JSONDecodeError:
+            continue
+        if not text[end:].lstrip().startswith("```"):
             continue
         if not isinstance(v, dict) or not isinstance(v.get("findings"), list):
             continue
@@ -287,13 +290,13 @@ def status(rid: str, gate: dict) -> dict:
     acc = accepted(rid, gate["request"])
     blocking = [f for f in rev.get("findings") or [] if f.get("severity") != "minor" and f["id"] not in acc]
     need = rev.get("touches_kv_or_graphs") is not False or bool(rev.get("kv_graph_hits"))
-    nc = negative_control(rid, gate["commit"]) if need else None
     if not need:
         ncs = "not needed"
-    elif nc is None:
-        ncs = "missing" if "NC" not in acc else "accepted without one"
+    elif "NC" in acc:
+        ncs = "accepted without one"
     else:
-        ncs = "passed" if nc.get("passed") is True else "failed"
+        nc = negative_control(rid, gate["commit"])
+        ncs = "missing" if nc is None else "passed" if nc.get("passed") is True else "failed"
     ok_nc = ncs in ("not needed", "passed", "accepted without one")
     return {"clear": not blocking and ok_nc, "blocking": blocking, "negative_control": ncs, "accepted": sorted(acc)}
 
@@ -321,14 +324,18 @@ def sandbox_argv(wt: Path, home: Path, cmd: list[str]) -> list[str] | None:
 
 
 def run_negative_control(rid: str, request: str, commit: str, test: str, plant: str, code_files: list[str],
-                         timeout_s: int = 900, sparse: bool = False) -> dict:
+                         timeout_s: int = 900, sparse: bool = False, *, git_lock=None) -> dict:
     """Run `test` sandboxed on a fresh checkout of `commit`: it must pass as committed, and fail once `plant` (a patch
     file in the tree) is applied. The plant must change non-test code that the change itself changes (`code_files`)
     and no test file; otherwise the control demonstrates nothing and fails. A test that only skips fails too.
     The ephemeral worktree and throwaway home directory are removed once the check finishes (git refs/commits stay)."""
+    from contextlib import nullcontext
+
     from arc import agents
     out: dict = {"commit": commit, "test": test, "plant": plant, "passed": False}
-    wt, _ = agents.worktree(rid, f"negctl-{request}", commit, sparse=sparse)
+    lock = git_lock if git_lock is not None else nullcontext()
+    with lock:
+        wt, _ = agents.worktree(rid, f"negctl-{request}", commit, sparse=sparse)
     out["worktree"] = str(wt)
     home = wt.parent / f"{wt.name}-home"
     try:
@@ -363,7 +370,8 @@ def run_negative_control(rid: str, request: str, commit: str, test: str, plant: 
         return out
     finally:
         try:
-            agents.remove_worktree(wt)
+            with lock:
+                agents.remove_worktree(wt)
         finally:
             shutil.rmtree(home, ignore_errors=True)
 
@@ -379,8 +387,9 @@ def _sandboxed_pytest(wt: Path, home: Path, test: str, timeout_s: int) -> dict:
         kw["env"] = {**os.environ, "HOME": str(home), "ARC_HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1"}
     p = subprocess.run(argv, **kw)
     tail = (p.stdout + p.stderr).strip().splitlines()[-3:]
-    last = tail[-1] if tail else ""
-    return {"rc": p.returncode, "tail": tail, "skipped_only": "skipped" in last and "passed" not in last}
+    summary = re.sub(r"\x1b\[[0-9;]*m", "", p.stdout).strip().splitlines()
+    passed = re.search(r"(?:^|[,=\s])([1-9]\d*) passed\b", summary[-1] if summary else "")
+    return {"rc": p.returncode, "tail": tail, "skipped_only": passed is None}
 
 
 def main(argv: list[str] | None = None) -> None:

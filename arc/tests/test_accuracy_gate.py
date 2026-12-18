@@ -323,7 +323,7 @@ def test_a_resumed_run_keeps_the_gsm8k_size_its_reference_measured_in_briefs_and
     def render(lane, ctx):
         raise Briefed(ctx)
     monkeypatch.setattr(om.agents, "render", render)
-    o.rid, o.latest_rows = "r", lambda: []
+    o.rid, o.dir, o.latest_rows = "r", Path("/wt"), lambda: []
     for name in ("_workload_text", "_regime_text", "_capability_text"):
         setattr(o, name, lambda: "")
     o.kb_brief = lambda lane: ("", [])

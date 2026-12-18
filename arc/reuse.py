@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 from infra.launcher import replay
@@ -30,17 +31,45 @@ def _sha(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
+def _checkpoint_hash(path: str, revision: str | None) -> str | None:
+    # Fetch already content-addresses local weights. Only hash the files ourselves
+    # for a runner without a fetch revision; don't import a remote SDK to do it.
+    if revision or not Path(path).is_absolute() or not Path(path).is_dir():
+        return revision
+    h = hashlib.sha256()
+    for directory, _, names in sorted(os.walk(path)):
+        for name in sorted(names):
+            file = Path(directory) / name
+            h.update(str(file.relative_to(path)).encode() + b"\0")
+            with file.open("rb") as source:
+                for block in iter(lambda: source.read(1 << 20), b""):
+                    h.update(block)
+            h.update(b"\0")
+    return h.hexdigest()[:40]
+
+
 def key(kind: str, spec, revision: str | None, image: str | None, root: Path, params: dict | None = None,
         bar_serve_args: list | None = None, context: int | None = None) -> dict:
     """The exact key of a reference measurement (kind: reference | calibration). `context`: the served context
     (--max-model-len); for the bar it decides which traces run at all."""
+    params = params or {}
+    config = root / "arc_engine.json"
     k = {"kind": kind, "model": spec.model, "revision": revision, "image": image,
+         "reference": spec.reference, "runner_module": os.environ.get("ARC_JOB_MODULE", "").strip() or "infra.launcher.job",
+         "setting": spec.setting, "engine_config_sha256": key_sha({
+             "file": _sha(config.read_bytes()) if config.is_file() else None,
+             "overrides": params.get("engine_config"), "env": params.get("engine_env")}),
          "hardware": {"gpu": spec.hardware.gpu, "count": spec.hardware.count}, "context": context}
+    if spec.weights.path:
+        k["checkpoint_path"] = spec.weights.path
+        k["checkpoint_hash"] = params.get("checkpoint_hash") or _checkpoint_hash(spec.weights.path, revision)
     if kind == "reference":
         prompts = root / "bench" / "oracle_prompts.jsonl"
         k["prompts_sha256"] = _sha(prompts.read_bytes()) if prompts.exists() else None
         k["settings"] = {**REFERENCE_DEFAULTS, **{x: (params or {})[x] for x in REFERENCE_DEFAULTS if x in (params or {})},
                          "accuracy_eval": spec.fidelity.accuracy_eval, "accuracy_n": spec.fidelity.gsm8k_n()}
+        if spec.fidelity.accuracy_eval == "gsm8k" and spec.fidelity.accuracy_escalate_n:
+            k["settings"]["accuracy_escalate_n"] = spec.fidelity.accuracy_escalate_n
         if spec.fidelity.evals:  # the eval rows the reference answered (added only when set: older keys still match)
             k["settings"]["evals"] = {e.name: _sha(json.dumps(e.rows(root), sort_keys=True).encode())
                                       for e in spec.fidelity.evals}

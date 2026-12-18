@@ -148,10 +148,15 @@ def sites(records: list[dict]) -> list[dict]:
     for rec in records:
         if rec.get("error") or not rec.get("scenario"):
             continue
-        timed = [w for w in rec.get("windows") or [] if w and w.get("recorded")]
-        for w in timed:
+        windows = rec.get("windows") or []
+        count = sum(1 for w in windows if w and w.get("recorded"))
+        for index, w in enumerate(windows):
+            if not w or not w.get("recorded"):
+                continue
             for s in window_sites(rec, w):
-                s["windows_of_scenario"] = len(timed)
+                s["windows_of_scenario"] = count
+                # Recorder k is job-global. The ordinal within a scenario survives a new job or variant.
+                s["window_index"] = index
                 out.append(s)
     return out
 
@@ -298,6 +303,28 @@ def window_steps(records: list[dict]) -> dict[str, dict]:
             if r0 is not None and rec["scenario"]["id"] not in out:
                 out[rec["scenario"]["id"]] = {"step_ms": round(statistics.median(steps), 3) if steps else None,
                                               "busy_ms": r0.get("busy_ms"), "gap_ms": r0.get("gap_ms")}
+    return out
+
+
+def _site_window(records: list[dict], site: dict) -> list[dict]:
+    """Pair the same shape and logical window across jobs, including windows with no residual sites."""
+    out = []
+    for rec in records:
+        sc = rec.get("scenario") or {}
+        if rec.get("error") or sc.get("id", "").split("@")[0] != site["scenario"].split("@")[0]:
+            continue
+        if ran_batch(rec) != site["batch"] or sc.get("prompt_tokens") != site["prompt_tokens"]:
+            continue
+        for index, w in enumerate(rec.get("windows") or []):
+            if not w:
+                continue
+            if "window_index" in site:
+                if index != site["window_index"]:
+                    continue
+            elif site.get("window") is not None and w.get("k") != site["window"]:
+                continue
+            out.append({**rec, "windows": [{**w, "k": site.get("window", index)}]})
+            break
     return out
 
 
@@ -455,7 +482,7 @@ def brief(site: dict, lever: str, why: str = "", sc: dict | None = None) -> dict
     """An agent task for one site and lever: the evidence, the flag to add (read at run time, default off), the gate,
     and the prediction it must write before its first GPU run."""
     keep = ("scenario", "regime", "kind", "lost_ms", "step_ms", "mean_step_ms", "busy_ms", "batch", "prompt_tokens",
-            "tag", "window", "seconds_lost_per_hour")
+            "tag", "window", "window_index", "seconds_lost_per_hour")
     return {"site": {k: site[k] for k in keep if k in site}, "lever": lever, "lever_text": LEVERS[lever], "why": why,
             "evidence": site.get("evidence"), "scaling": sc or {}, "flag": flag_of(site, lever),
             "flag_rule": "the change is on by default; the flag set to 0 turns it off, read at run time (per step), so the "
@@ -470,16 +497,24 @@ def brief(site: dict, lever: str, why: str = "", sc: dict | None = None) -> dict
 def verdict(before: dict, after: dict, others_before: list[dict], others_after: list[dict], spread_ms: float) -> dict:
     """The site's own gate: its lost time down by half or more, the step's median down, and no other site up beyond the
     windows' spread."""
+    def key(s):
+        return s["kind"], s["scenario"].removesuffix("@off"), s.get("window")
+
     down = before["lost_ms"] - after["lost_ms"]
-    worse = [a for a in others_after for b in others_before
-             if (a["kind"], a["scenario"]) == (b["kind"], b["scenario"]) and a["lost_ms"] - b["lost_ms"] > spread_ms]
-    ok = down >= 0.5 * before["lost_ms"] and after["step_ms"] < before["step_ms"] and not worse
-    why = [f"lost {after['lost_ms']} of {before['lost_ms']} ms (needs at most half)" if down < 0.5 * before["lost_ms"] else "",
+    old = {key(s): s["lost_ms"] for s in others_before}
+    new = {key(s): s["lost_ms"] for s in others_after}
+    # An absent kind costs zero in its own window; moving the loss to a new kind is a regression too.
+    worse = [(k[0], k[1], new[k]) for k in sorted(old.keys() | new.keys(), key=str)
+             if new.get(k, 0.0) - old.get(k, 0.0) > spread_ms]
+    same = key(before) == key(after)
+    ok = same and down >= 0.5 * before["lost_ms"] and after["step_ms"] < before["step_ms"] and not worse
+    why = ["different site or window" if not same else "",
+           f"lost {after['lost_ms']} of {before['lost_ms']} ms (needs at most half)" if down < 0.5 * before["lost_ms"] else "",
            f"step {after['step_ms']} not below {before['step_ms']} ms" if after["step_ms"] >= before["step_ms"] else "",
-           f"other sites worse: {[(w['kind'], w['scenario']) for w in worse]}" if worse else ""]
+           f"other sites worse: {[(kind, sid) for kind, sid, _ in worse]}" if worse else ""]
     return {"pass": ok, "lost_before_ms": before["lost_ms"], "lost_after_ms": after["lost_ms"],
             "step_before_ms": before["step_ms"], "step_after_ms": after["step_ms"],
-            "others_worse": [(w["kind"], w["scenario"], w["lost_ms"]) for w in worse],
+            "others_worse": worse,
             "why": "pass" if ok else "; ".join(x for x in why if x)}
 
 
@@ -499,7 +534,8 @@ def proposals(ranked: list[dict], min_lost_s_per_h: float, max_sites: int, found
             out.append({"cause": f"overhead/{s['kind']}", "lever": f"{LEVERS[lv]}: {s['scenario']} {s['kind']} "
                         f"{s['lost_ms']} ms of a {s['step_ms']} ms step", "lane": LANE_OF[lv],
                         # the accounting row the site's time is in (arc/accounting.py: wall - GPU busy is host gap)
-                        "phase": "prefill" if s["kind_of_step"] in ("prefill", "mixed") else "host gap",
+                        "phase": "collectives" if s["kind"] == "H7" else (
+                            "prefill" if s["kind_of_step"] in ("prefill", "mixed") else "host gap"),
                         "regime": s["regime"], "lost_s_per_h": s["seconds_lost_per_hour"],
                         "est_gain_pct": round(min(95.0, 100 * s["seconds_lost_per_hour"] / HOUR_S), 2),
                         "brief": b, "evidence": json.dumps({k: b[k] for k in ("site", "why", "evidence", "scaling", "flag",
@@ -705,6 +741,7 @@ class OverheadLoop:
         """One profile job on the lever's commit: the site's scenario (at the shape that ran) with the change on (its
         default), and again as a variant with its flag at 0 (off) in the same engine; the verdict on the site's lost time
         and the step, off before and on after."""
+        from contextlib import nullcontext
         from arc import agents
 
         site, n = b["site"], len(self.recs("gate")) + 1
@@ -713,31 +750,40 @@ class OverheadLoop:
         params = {**(self.cfg.profile_job or {}), "job": job_of(sid), "tag": tag, "only": [sid], "host_sampling": True,
                   "variants": [{"suffix": "off", "env": {b["flag"]: "0"}}],
                   "shapes": {sid: [{"batch": site["batch"], "prompt_tokens": site["prompt_tokens"]}]}}
+        git_lock = getattr(self.o, "_git_lock", nullcontext())
         try:
-            wt, _ = agents.worktree(self.o.rid, tag, v["commit"], sparse=self.o.sparse)
-            params["resin_src"] = str(wt)
+            with git_lock:
+                wt, _ = agents.worktree(self.o.rid, tag, v["commit"], sparse=self.o.sparse)
         except Exception as e:  # noqa: BLE001 - recorded: the gate fails without a checkout
             return self.gate_rec(v, b, tag, {"pass": False, "why": f"no checkout of {str(v.get('commit'))[:12]}: {e}"[:300]})
-        self.o.rec("oloop", "gate_started", lever=v["lever"], commit=v.get("commit"), tag=tag, params=params,
-                   prediction=b.get("prediction"),
-                   summary=f"site gate {tag}: {site['scenario']} {site['kind']} with the change on, and off ({b['flag']}=0)")
-        res = self.o.job("profile", params, tag)
+        try:
+            params["resin_src"] = str(wt)
+            self.o.rec("oloop", "gate_started", lever=v["lever"], commit=v.get("commit"), tag=tag, params=params,
+                       prediction=b.get("prediction"),
+                       summary=f"site gate {tag}: {site['scenario']} {site['kind']} with the change on, and off ({b['flag']}=0)")
+            res = self.o.job("profile", params, tag)
+        finally:
+            with git_lock:
+                agents.remove_worktree(wt)
         if res.get("error"):
             return self.gate_rec(v, b, tag, {"pass": False, "why": f"the profile job failed: {str(res['error'])[:300]}"})
-        found = sites(load(self.o.dir / "profile" / tag))
+        records = _site_window(load(self.o.dir / "profile" / tag), site)
+        found = sites(records)
         on = [s for s in found if not s.get("variant")]
         off = [s for s in found if s.get("variant") == "off"]
         before = next((s for s in off if s["kind"] == site["kind"]), None)
         if before is None:
             return self.gate_rec(v, b, tag, {"pass": False, "why": f"the window with the change off has no {site['kind']} "
                                                                    "site: the measurement does not show the site it was asked for"})
-        step_on = next((s["step_ms"] for s in on), None)
-        if step_on is None:
+        on_id = before["scenario"].removesuffix("@off")
+        steps = window_steps([r for r in records if not r["scenario"].get("variant")])
+        step_on = steps.get(on_id, {}).get("step_ms")
+        if not step_on:
             return self.gate_rec(v, b, tag, {"pass": False, "why": "the window with the change on recorded nothing"})
-        after = next((s for s in on if s["kind"] == site["kind"]), {**before, "lost_ms": 0.0, "step_ms": step_on})
-        key = lambda s: (s["kind"], s["scenario"].split("@")[0])  # noqa: E731 - off and on name the same scenario
-        g = verdict(before, after, [{**s, "scenario": key(s)[1]} for s in off if s["kind"] != site["kind"]],
-                    [{**s, "scenario": key(s)[1]} for s in on if s["kind"] != site["kind"]], 0.05 * before["step_ms"])
+        after = next((s for s in on if s["scenario"] == on_id and s["kind"] == site["kind"]),
+                     {**before, "scenario": on_id, "lost_ms": 0.0, "step_ms": step_on})
+        g = verdict(before, after, [s for s in off if s["kind"] != site["kind"]],
+                    [s for s in on if s["kind"] != site["kind"]], 0.05 * before["step_ms"])
         return self.gate_rec(v, b, tag, g)
 
     def gate_rec(self, v: dict, b: dict, tag: str, g: dict) -> dict:
@@ -777,12 +823,20 @@ class OverheadLoop:
                                                                      f"{site['lost_ms']}): the merge did not keep the gain",
                    summary=f"re-measuring {sid} on {branch} after {len(levers)} merged overhead lever(s)")
         res = self.o.job("profile", params, tag)
-        got = [s for s in sites(load(self.o.dir / "profile" / tag)) if s["kind"] == site["kind"]] if not res.get("error") else []
-        lost = got[0]["lost_ms"] if got else (0.0 if not res.get("error") else None)
+        records = [] if res.get("error") else load(self.o.dir / "profile" / tag)
+        measurements = {}
+        for gate in gates:
+            target = gate["site"]
+            windows = [r for r in _site_window(records, target) if not r["scenario"].get("variant")]
+            timed = next(iter(window_steps(windows).values()), None)
+            if timed and timed["step_ms"]:
+                loss = next((s["lost_ms"] for s in sites(windows) if s["kind"] == target["kind"]), 0.0)
+                measurements[gate["lever"]] = {"lost_ms": loss, "step_ms": timed["step_ms"]}
+        lost = measurements.get(levers[-1], {}).get("lost_ms")
         verdict_ = ("not measured" if lost is None else "inside" if lost <= 1.25 * want + 0.5
                     else "outside the range, not wrong" if lost <= 0.5 * site["lost_ms"] else "wrong")
         self.o.rec("oloop", "remeasure_result", scenario=sid, tag=tag, levers=levers, lost_ms=lost, verdict=verdict_,
-                   error=res.get("error"), summary=f"{sid} {site['kind']} on {branch}: "
+                   measurements=measurements, error=res.get("error"), summary=f"{sid} {site['kind']} on {branch}: "
                    + (f"{lost} ms per step ({verdict_})" if lost is not None else f"failed: {str(res.get('error'))[:200]}"))
         return 1
 
@@ -791,14 +845,35 @@ class OverheadLoop:
         `gap_closed` with both numbers (it stays in the queue, ranked by what is left)."""
         merged = {k for k, st in self.o.lever_states().items() if st.get("status") == "merged"}
         closed = {(r["scenario"], r["site_kind"]) for r in self.recs("gap_closed")}
-        for r in self.recs("gate"):
-            if not r["pass"] or r["lever"] not in merged:
+        rows = self.recs()
+        for pos, r in enumerate(rows):
+            if r.get("kind") != "gate" or not r["pass"] or r["lever"] not in merged:
                 continue
             s = r["site"]
             key = (s["scenario"], s["kind"])
             if key in closed:
                 continue
-            now = next((x for x in ranked if (x["scenario"], x["kind"]) == key and x.get("tag") != s.get("tag")), None)
+            base = s["scenario"].split("@")[0]
+            latest = next((m for m in reversed(rows[pos + 1:]) if m.get("kind") == "remeasure_result"
+                           and m.get("scenario", "").split("@")[0] == base
+                           and (not m.get("levers") or r["lever"] in m["levers"])), None)
+            if latest and (latest.get("error") or latest.get("verdict") == "not measured"):
+                continue
+            window_key = "window_index" if "window_index" in s else "window"
+            peers = [x for x in ranked if not x.get("variant") and x["scenario"].split("@")[0] == base
+                     and x.get("tag") != s.get("tag") and (not latest or x.get("tag") == latest.get("tag"))
+                     and all(x.get(k, s.get(k)) == s.get(k) for k in (window_key, "batch", "prompt_tokens") if k in s)]
+            now = next((x for x in peers if x["kind"] == key[1]), None)
+            if latest and "measurements" in latest:
+                measured = latest["measurements"].get(r["lever"])
+                if not measured:
+                    continue
+                now = {**measured, "tag": latest["tag"]}
+            elif now is None and peers and (latest or str(peers[0].get("tag")).startswith("oloop-after-")):
+                # Legacy rows lack per-lever measurements. A timed peer is evidence the window really ran.
+                now = {**peers[0], "lost_ms": 0.0}
+            elif now is None and latest and latest.get("lost_ms") == 0 and latest.get("step_ms"):
+                now = {"lost_ms": 0.0, "step_ms": latest["step_ms"], "tag": latest.get("tag")}
             if now is not None and now["lost_ms"] <= 0.5 * s["lost_ms"]:
                 closed.add(key)
                 self.o.rec("oloop", "gap_closed", scenario=key[0], site_kind=key[1], lever=r["lever"],

@@ -12,7 +12,7 @@ import json
 
 import pytest
 
-from arc import ledger, review, runs, signing, steering
+from arc import caps, ledger, review, runs, signing, steering
 from arc.spec import RunSpec
 
 RID = "steer-test"
@@ -32,6 +32,7 @@ class FakeOrch:
         self.stopped: list[str] = []
         self.live = [{"agent": "sched-r1-1", "lane": "sched", "lever": LEVERS[1], "round": 1},
                      {"agent": "step-r1-2", "lane": "step", "lever": LEVERS[2], "round": 1}]
+        self.meter = caps.ApiMeter(self.dir / "spend.jsonl", self.spec.lanes.max_agent_usd, self.spec.api_cap())
         self.steer = steering.Steering(self)
 
     def signed_record(self, stream: str, kind: str, **kw):

@@ -35,7 +35,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from arc import agents, ledger, researcher, rule_engine
+from arc import accounting, agents, ledger, researcher, rule_engine
 from arc.live import sol_watch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -182,13 +182,28 @@ def _extract_json_block(text: str) -> dict[str, Any] | None:
     return None
 
 
+ACCOUNTING_PHASES = (*accounting.LANE_OF, "step")
+
+
+def accounting_phase(phase: str | None, lane: str) -> str:
+    """Step is the aggregate decode row. Speculative decoding is a lane, not a phase."""
+    value = str(phase or "").strip().casefold()
+    if value in ("decode", "specdec"):
+        return "step"
+    return next((p for p in ACCOUNTING_PHASES if p.casefold() == value),
+                "prefill" if lane == "sched" else "step")
+
+
 def _build_architect_prompt(
     diagnosis: dict[str, Any],
     playbooks: list[dict[str, Any]],
     research_md: str,
-    existing_levers: list[str],
+    existing_levers: list[str] | dict[str, list[str]],
     rejected_summary: list[str],
 ) -> str:
+    groups = existing_levers if isinstance(existing_levers, dict) else {"open": existing_levers}
+    inventory = "\n".join(f"- {status.capitalize()} levers: {', '.join(groups.get(status) or []) or 'none'}"
+                          for status in ("merged", "open", "rejected"))
     sig = diagnosis.get("signals") or {}
     sol = diagnosis.get("sol_evaluation") or {}
     pb_lines = "\n".join(
@@ -233,7 +248,7 @@ to **absolute hardware Speed-of-Light** (crushing the reference engine is ONLY a
 {research_md}
 
 ## Recently Attempted / Existing Levers & Diagnostic Failure Forensics (Learn & Never Repeat Dead Ends!)
-- Open/closed levers (sample): {', '.join(existing_levers[-15:]) if existing_levers else 'none'}
+{inventory}
 - Recent rejections & lane reports: {'; '.join(rejected_summary[-10:]) if rejected_summary else 'none'}
 
 ## Rules of Engagement (Production-Grade Speed-of-Light Standards)
@@ -253,7 +268,7 @@ to **absolute hardware Speed-of-Light** (crushing the reference engine is ONLY a
     {{
       "lever": "Concise, concrete lever title (<=120 chars)",
       "lane": "sched|step|runtime|specdec|kernels|arith",
-      "phase": "prefill|attention|weights (GEMM + MoE)|elementwise + norms|decode|specdec",
+      "phase": "{'|'.join(ACCOUNTING_PHASES)}",
       "est_gain_pct": 25.0,
       "playbook_id": "optional matching playbook id or null",
       "allow_valley_dip": false,
@@ -349,7 +364,7 @@ def _deterministic_proposals_from_playbooks(
         _add({
             "lever": "Scale CUDA-graphed speculative decoding and fused verify/commit across full concurrency batch",
             "lane": "specdec",
-            "phase": "decode",
+            "phase": "step",
             "est_gain_pct": 30.0,
             "playbook_id": pb["id"] if pb else "pb_full_batch_specdec_scaling",
             "allow_valley_dip": True,
@@ -386,7 +401,7 @@ def plan_round(
     rid: str,
     checkout: Path,
     diagnosis: dict[str, Any],
-    existing_levers: list[str] | None = None,
+    existing_levers: list[str] | dict[str, list[str]] | None = None,
     rejected_summary: list[str] | None = None,
     use_web_research: bool = True,
     use_llm_architect: bool = True,
@@ -400,7 +415,8 @@ def plan_round(
         features=diagnosis.get("model_features") or [],
         trigger_codes=diagnosis.get("trigger_codes") or [],
     )
-    existing_set = set(existing_levers or [])
+    existing_set = ({name for group in existing_levers.values() for name in group}
+                    if isinstance(existing_levers, dict) else set(existing_levers or []))
 
     # 1. Dispatch Read-Only Web Research Agent for open structural blockers when needed
     research_briefs: list[dict[str, Any]] = []
@@ -456,7 +472,7 @@ def plan_round(
                 diagnosis=diagnosis,
                 playbooks=playbooks,
                 research_md=research_md,
-                existing_levers=list(existing_set),
+                existing_levers=existing_levers or [],
                 rejected_summary=rejected_summary or [],
             )
             drop_keys = {"ARC_OPERATOR_SECRET", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"}
@@ -537,9 +553,9 @@ def plan_round(
                             llm_proposals.append({
                                 "lever": str(p["lever"]).strip()[:140],
                                 "lane": lane,
-                                "phase": str(p.get("phase") or "prefill").strip(),
-                                "est_gain_pct": float(p.get("est_gain_pct") or 20.0),
-                                "playbook_id": p.get("playbook_id"),
+                                "phase": accounting_phase(p.get("phase"), lane),
+                                "est_gain_pct": float(p["est_gain_pct"] if p.get("est_gain_pct") is not None else 20.0),
+                                "playbook_id": str(p.get("playbook_id") or "").strip() or None,
                                 "allow_valley_dip": bool(p.get("allow_valley_dip")),
                                 "valley_counter": p.get("valley_counter"),
                                 "followup_lever": p.get("followup_lever"),
@@ -673,7 +689,7 @@ def evaluate_valley_unlock(
         "followup": {
             "lever": str(followup_lever)[:140],
             "lane": followup_lane,
-            "phase": "prefill" if unlock_kind == "cache_hit_unlock" else "decode",
+            "phase": "prefill" if unlock_kind == "cache_hit_unlock" else "step",
             "est_gain_pct": 40.0,
             "brief_note": followup_note,
         },

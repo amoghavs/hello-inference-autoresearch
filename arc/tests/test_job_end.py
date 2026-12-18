@@ -15,10 +15,10 @@ import pytest
 
 from arc import ledger, remote_end
 from arc import orchestrator as om
-from arc.spec import Reliability
+from arc.spec import Reliability, app_name
 
 REPO = Path(__file__).resolve().parents[2]
-APP = "arc-run-r-agentx"
+APP = app_name("r", "agentx")
 FAKE_MODAL = """#!{py}
 import fcntl, json, sys
 from pathlib import Path
@@ -610,6 +610,8 @@ def orch(tmp_path, monkeypatch):
     o = object.__new__(om.Orchestrator)
     o.rid, o.dir, o.dry, o.job_proc, o.confirming, o.current = "r", tmp_path / "runs" / "r", False, None, False, "calibration"
     o.term_pending = False
+    o._tls, o._job_lock, o._active_procs = threading.local(), threading.Lock(), set()
+    o._holding_jobs = o._confirming_jobs = 0
     o.dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(om, "ROOT", tmp_path)
     o.spec = SimpleNamespace(model="m/M", budget_usd=100.0, workload=SimpleNamespace(kind="agentx", conc=[2, 4], duration=1200, mode="fast"),
@@ -1208,11 +1210,11 @@ def test_an_official_allowance_comes_only_from_official_loads(orch, tmp_path):
 # ---- the right app -------------------------------------------------------------------------------------------------
 def test_a_gate_job_is_looked_up_under_the_name_it_runs_under(modal, orch, monkeypatch):
     """A gate's engine job has a suffix in its app name; looking up the plain name found nothing and said it ended."""
-    modal.put(apps=[_row("ap-9", "arc-run-r-resin-g-sched-1")])
+    modal.put(apps=[_row("ap-9", app_name("r", "resin-g-sched-1"))])
     _job(orch, monkeypatch, _fake_job("", "ap-9", rc=1), "resin",
          {"conc": [2], "duration_s": 60, "job_suffix": "g-sched-1"}, "g-sched-1")
     assert _stops(modal) and set(_stops(modal)) == {"ap-9"}
-    assert [r for r in ledger.read("r", "jobs") if r["kind"] == "job_start"][0]["app"] == "arc-run-r-resin-g-sched-1"
+    assert [r for r in ledger.read("r", "jobs") if r["kind"] == "job_start"][0]["app"] == app_name("r", "resin-g-sched-1")
 
 
 # ---- run_yielding --------------------------------------------------------------------------------------------------
@@ -1555,11 +1557,14 @@ lease_low.run_yielding([sys.executable, "-c", "import time; time.sleep({job_s!r}
                        record=Path({home!r}) / "t.apps.jsonl")
 """
 ORCHESTRATOR = STAND_INS + """
+import threading
 from types import SimpleNamespace
 from arc import orchestrator as om
 o = object.__new__(om.Orchestrator)
 o.rid, o.dir, o.dry, o.job_proc, o.confirming, o.term_pending, o.current = "r", Path({home!r}) / "runs/r", False, None, \
     False, False, "calibration"
+o._tls, o._job_lock, o._active_procs = threading.local(), threading.Lock(), set()
+o._holding_jobs = o._confirming_jobs = 0
 o.dir.mkdir(parents=True, exist_ok=True)
 from arc.spec import Reliability
 o.spec = SimpleNamespace(model="m/M", budget_usd=100.0, workload=SimpleNamespace(conc=[2], duration=60, mode="fast"),

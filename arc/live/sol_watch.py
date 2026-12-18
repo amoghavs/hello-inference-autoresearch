@@ -262,7 +262,8 @@ def extract_engine_signals(
             if samp:
                 ctx_overflow_share = sum(1 for x in samp if float(x) > max_w) / len(samp)
 
-    evictions = int(_safe_float(fam.get("resin:prefix_cache_evictions_total"), 0.0) or 0)
+    count = _safe_float(fam.get("resin:prefix_cache_evictions_total"))
+    evictions = int(count) if count is not None else None
     kv_slab_use = _safe_float(m.get("kv_slab_use") or fam.get("resin:token_usage"))
 
     return {
@@ -391,14 +392,15 @@ def evaluate_sol_window(
 
     # 2. CACHE_REGIME_MISMATCH — prefix reuse lags trace/ref reuse potential OR heavy KV thrashing
     hit_gap_pp = _safe_float(signals.get("cache_hit_gap_pp"))
-    evictions = int(signals.get("evictions") or 0)
-    if (hit_gap_pp is not None and hit_gap_pp >= th["max_cache_hit_gap_pp"]) or evictions >= th["max_evictions_per_window"]:
+    evictions = _safe_float(signals.get("evictions"))
+    thrashing = evictions is not None and evictions >= th["max_evictions_per_window"]
+    if (hit_gap_pp is not None and hit_gap_pp >= th["max_cache_hit_gap_pp"]) or thrashing:
         details = []
         if hit_gap_pp is not None and hit_gap_pp >= th["max_cache_hit_gap_pp"]:
             act = (signals.get("cache_hit_rate") or 0.0) * 100.0
             exp = (signals.get("expected_reuse_share") or 0.0) * 100.0
             details.append(f"cache hit rate {act:.1f}% lags workload/reference reuse {exp:.1f}% by {hit_gap_pp:.1f} pp")
-        if evictions >= th["max_evictions_per_window"]:
+        if thrashing:
             details.append(f"{evictions:,} KV prefix evictions (kv_slab_use={(signals.get('kv_slab_use') or 0)*100:.1f}%)")
         triggers.append({
             "code": "CACHE_REGIME_MISMATCH",

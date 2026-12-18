@@ -29,6 +29,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 import time
 import traceback
 import uuid
@@ -114,6 +115,50 @@ def edit_schema(kind: str) -> dict:
 def lever_id(name: str) -> str:
     """A lever's short, stable id (lever names are sentences)."""
     return "L" + hashlib.sha1(str(name).encode()).hexdigest()[:8]
+
+
+OPEN_LEVER_STATES = {"proposed", "staffed", "testing", "confirmed", "review_blocked"}
+
+
+def _lever_key(name: str, playbook_id: str | None) -> tuple[set[str], str]:
+    # Ignore punctuation, case, whitespace, underscores and word order without changing ledger IDs.
+    return set(re.findall(r"[^\W_]+", name.casefold())), str(playbook_id or "").strip().casefold()
+
+
+def distinct_levers(items: list[dict], states: dict, *, incoming: bool = False) -> list[dict]:
+    """Keep the first equivalent proposal. At intake, already queued proposals also take precedence."""
+    seen = [_lever_key(name, st.get("playbook_id")) for name, st in states.items()
+            if (st.get("status") == "merged" or st.get("status") in OPEN_LEVER_STATES)
+            and (incoming or st.get("status") != "proposed")]
+    out = []
+    for item in items:
+        name = item["lever"]
+        tokens, book = _lever_key(name, item.get("playbook_id") or (states.get(name) or {}).get("playbook_id"))
+        if not tokens or any((book and book == other_book) or len(tokens & other) >= 0.65 * len(tokens | other)
+                             for other, other_book in seen):
+            continue
+        seen.append((tokens, book))
+        out.append(item)
+    return out
+
+
+def _diverse_picks(ranked: list[dict], pinned: set[str], k: int) -> list[dict]:
+    """Respect pins and the first choice, then maximize new dimensions, breaking ties by rank."""
+    remaining = list(ranked)
+    picks = []
+    seen = set()
+
+    def dimensions(item: dict) -> set:
+        return {(key, item[key]) for key in ("lane", "phase", "playbook_id") if item.get(key)}
+
+    while remaining and len(picks) < k:
+        best = remaining[0]
+        if picks and best["lever"] not in pinned:
+            best = max(remaining, key=lambda item: len(dimensions(item) - seen))
+        picks.append(best)
+        seen.update(dimensions(best))
+        remaining.remove(best)
+    return picks
 
 
 # ---- reading the ledger (the API, the orchestrator and the lane tool share these) ------------------------------------
@@ -700,25 +745,33 @@ class Steering:
     def propose_levers(self, round_no: int, ranked: list[dict], k: int) -> list[dict]:
         """The round's ranking as `levers-r<n>`: the top of it with predicted gains, and the k it staffs. Returns
         the picks as decided (an edit or veto inside the window changes them)."""
-        top, pinned, states = ranked[:12], set(pins(self.rid)), self.o.lever_states()
+        def select(states: dict, order: list[str]) -> tuple[list[dict], list[dict]]:
+            eligible = [x for x in reorder(ranked, order) if (states.get(x["lever"]) or {}).get("status") == "proposed"]
+            unique = distinct_levers(eligible, states)
+            return unique, _diverse_picks(unique, set(order), k)
+
+        states, order = self.o.lever_states(), pins(self.rid)
+        unique, picks = select(states, order)
+        # A diverse pick may be outside the preview. Always show it so the owner can veto it.
+        top = unique[:12] + [x for x in picks if x not in unique[:12]]
+        pinned = set(order)
         why = {x["lever"]: str((states.get(x["lever"]) or {}).get("evidence") or "")[:400] or
                f"proposed by {x.get('source')}" for x in top}
         content = {"levers": [{"id": lever_id(x["lever"]), "lever": x["lever"], "lane": x.get("lane"),
                                "phase": x.get("phase"), "regime": x.get("regime"),
                                "expected_gain_pct": x.get("expected_gain_pct"), "why": why[x["lever"]],
+                               "priority_score": x.get("priority_score"), "playbook_id": x.get("playbook_id"),
                                "source": x.get("source"), "status": x.get("status"), "pinned": x["lever"] in pinned}
                               for x in top],
-                   "staff": [lever_id(x["lever"]) for x in ranked[:k]], "k": k}
-        rationale = (f"round {round_no}: {len(ranked)} open lever(s) ranked by predicted gain (gap x regime weight x "
-                     f"knowledge prior); staffing the top {min(k, len(ranked))}")
+                   "staff": [lever_id(x["lever"]) for x in picks], "k": k}
+        rationale = (f"round {round_no}: {len(unique)} distinct levers; staffing {len(picks)} by operator order, "
+                     "priority and diversity of lane, phase and playbook")
         p = self.propose([{"id": f"levers-r{round_no}", "type": "levers", "round": round_no, "content": content,
                            "options": {}, "rationale": rationale}])[0]
         self.supersede("levers", p["id"])
         if p["status"] == "vetoed":
             return []
-        states = self.o.lever_states()
-        still = [x for x in self.order(ranked) if (states.get(x["lever"]) or {}).get("status") == "proposed"]
-        return still[:k]
+        return select(self.o.lever_states(), pins(self.rid))[1]
 
     def propose_lanes(self, round_no: int, picks: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
         """Each lane's staffing as `lane-<agent>`: its lever, brief and model-API budget. Returns the picks that go
