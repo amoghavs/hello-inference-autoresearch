@@ -3374,6 +3374,7 @@ class Orchestrator:
         imb = (sig.get("expert_imbalance") or {}).get("max_over_mean_per_layer") or []
         moe_boost = 1.3 if imb and max(imb) > 2.0 else 1.0
         tops = {r["regime"]: r for r in rows if r.get("total")}
+        decode_tops = [k for k in tops if not k.startswith("prefill")]
         # each regime's weight is its measured share of the served workload's step time (lessons #4, #5): prefill
         # rows the mean prompt share over the workload's points, a decode row the decode share at its nearest point
         wr = self.workload_regime()
@@ -3381,12 +3382,12 @@ class Orchestrator:
 
         def weight(regime: str) -> float:
             if not shares:
-                return 0.2 if regime.startswith("prefill") else 0.8 / max(1, len(tops))
+                return 0.2 if regime.startswith("prefill") else 0.8 / max(1, len(decode_tops))
             if regime.startswith("prefill"):
                 return wr["prefill_share"]
             m = re.match(r"decode b(\d+)", regime)
             near = min(shares, key=lambda c: abs(c - int(m.group(1)))) if m else None
-            return (1.0 - (shares[near] if near is not None else wr["prefill_share"])) / max(1, len(tops))
+            return (1.0 - (shares[near] if near is not None else wr["prefill_share"])) / max(1, len(decode_tops))
         out = []
         from arc.kb import registry
         enabled = [c for c in (self.capability_match()["enabled"] if self.read("capabilities") else [])]
