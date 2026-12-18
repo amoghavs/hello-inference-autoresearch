@@ -5974,8 +5974,9 @@ class Orchestrator:
                     measured = self.engine_job(src, tag=name, diagnostic=True)
                     check, measured = self._integration_judge(measured, name, src)
                     runs.append(summary(name, measured, check))
-                    if (not runs[-1]["score"] or check.get("blocked") or check["verdict"] == "failed"
-                            or (check.get("perf") or {}).get("ttft_regression")):
+                    is_cand = runs is cand
+                    if (not runs[-1]["score"] or check["verdict"] == "failed"
+                            or (is_cand and (check.get("blocked") or (check.get("perf") or {}).get("ttft_regression")))):
                         verdict["confirmation_error"] = f"{name} failed confirmation: {check['reason']}"
                         return False
         finally:
