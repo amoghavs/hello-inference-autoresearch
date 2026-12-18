@@ -60,6 +60,11 @@ def _custom_job_module() -> str | None:
     return mod or None
 
 
+def _custom_kar_driver_module() -> str | None:
+    mod = os.environ.get("ARC_KAR_DRIVER_MODULE", "").strip()
+    return mod or None
+
+
 def _offline_mode() -> bool:
     return os.environ.get("ARC_OFFLINE", "").strip() == "1"
 
@@ -4131,7 +4136,7 @@ class Orchestrator:
             n = r["job"]["gpu"]["count"]
             if len(self.lane_jobs) >= int(st["job_parallel"]) or busy + n > self.spec.hardware.count:
                 break
-            if not self.dry and not GPUS[self.spec.hardware.gpu]["modal"]:
+            if not self.dry and not GPUS[self.spec.hardware.gpu]["modal"] and not gpu_jobs.custom_gpu_job_module():
                 self.job_verdict(r, "failed", reason=f"{self.spec.hardware.gpu} has no execution backend here")
                 continue
             # its own max_usd less its yielded tries; run 143750's reference check was charged two restarts' cut-off
@@ -4161,14 +4166,17 @@ class Orchestrator:
             gpu_jobs.pack(d / "inputs", d / "inputs.tar")
         attempt = 1 + len(self._attempts_done(self.read("jobs"), rq))
         gpu_jobs.keep_aside(d / "params.json")
-        params = {"backend": "local" if self.dry else "modal", "app": app_name(self.rid, "job"),
+        custom_gpu = None if self.dry else gpu_jobs.custom_gpu_job_module()
+        params = {"backend": "custom" if custom_gpu else ("local" if self.dry else "modal"), "app": app_name(self.rid, "job"),
                   "tags": {"arc_run": self.rid, "arc_request": rq, "arc_attempt": str(attempt)}, "attempt": attempt,
-                  "image": st["images"][job["image"]], "gpu": f"{GPUS[self.spec.hardware.gpu]['modal']}:{n}",
+                  "image": st["images"][job["image"]],
+                  "gpu": f"{GPUS[self.spec.hardware.gpu].get('modal') or self.spec.hardware.gpu}:{n}",
                   "gpus": n, "lifetime_s": life, "command_s": cmd_s, "grace_s": gpu_jobs.GRACE_S,
                   "inputs_tar": str(d / "inputs.tar"), "workdir": job["workdir"], "command": job["command"],
                   "env": job["env"], "outputs": job["outputs"], "progress": job["progress"],
-                  "cache_volume": gpu_jobs.cache_volume(self.rid, agent) if job["cache"] and not self.dry else None,
-                  "store_volume": gpu_jobs.STORE_VOLUME if job.get("store") and not self.dry else None,
+                  "cache_volume": gpu_jobs.cache_volume(self.rid, agent) if job["cache"] and not self.dry and not custom_gpu else None,
+                  "store_volume": gpu_jobs.STORE_VOLUME if job.get("store") and not self.dry and not custom_gpu else None,
+                  "store_dir": str(self.dir / "kloop" / "store") if job.get("store") else None,
                   "live_dir": str(res_dir / "live"), "job_dir": str(d),
                   "max_output_bytes": int(st["job_output_mb"]) << 20, "max_output_files": int(st["job_output_files"])}
         (d / "params.json").write_text(json.dumps(params, indent=1))
@@ -4806,8 +4814,14 @@ class Orchestrator:
         requests on the lane's spool. Without the launcher installed, the request is refused."""
         self.rec("kar", "kar_started", request=req["request"], agent=req["agent"])
         launch = KAR_LAUNCH
+        kar_mod = None if self.dry else _custom_kar_driver_module()
         if self.dry:
             res = self.job("kar", {"task": Path(req["task"]).name, "path": req["task"]}, req["request"])
+        elif kar_mod:
+            try:
+                return self._start_custom_kar(req, kar_mod)
+            except Exception as e:  # noqa: BLE001
+                res = {"rc": None, "minutes": 0, "status": "failed", "log_tail": f"{type(e).__name__}: {e}"[:400]}
         elif not launch.is_file():
             res = {"rc": None, "minutes": 0, "status": "refused", "log_tail": KAR_REFUSED}
         else:
@@ -4821,6 +4835,34 @@ class Orchestrator:
                  **{k: v for k, v in res.items() if k not in ("kind", "task")}, task=Path(req["task"]).name,
                  op=lever or Path(req["task"]).name)
         return res
+
+    def _start_custom_kar(self, req: dict, mod_name: str) -> None:
+        import importlib
+        mod = importlib.import_module(mod_name)
+        fn = getattr(mod, "run_kar_task")
+        run_dir = self.dir / "kar" / req["agent"]
+        run_dir.mkdir(parents=True, exist_ok=True)
+        cancel_ev = threading.Event()
+        holder: dict = {"result": None, "error": None}
+        spec_dict = self.spec.model_dump(mode="json")
+
+        def _worker() -> None:
+            try:
+                holder["result"] = fn(req, run_dir, rid=self.rid, root=ROOT, spec=spec_dict, cancel=cancel_ev)
+            except Exception as e:  # noqa: BLE001
+                holder["error"] = f"{type(e).__name__}: {e}"[:1000]
+
+        th = threading.Thread(target=_worker, daemon=True, name=f"kar-{req['request']}")
+        self.kar_runs[req["request"]] = {
+            "thread": th,
+            "cancel": cancel_ev,
+            "holder": holder,
+            "req": req,
+            "run_dir": run_dir,
+            "t0": time.time(),
+        }
+        th.start()
+        self.log(f"kar {req['request']} ({req['agent']}): custom driver {mod_name}.run_kar_task started")
 
     def _start_kar(self, req: dict, launch: Path) -> None:
         start = next(r for r in reversed(self.read("agents")) if r.get("kind") == "agent_start" and r["agent"] == req["agent"])
@@ -4880,8 +4922,39 @@ class Orchestrator:
         """Judge kar drivers that have ended, and stop those over their minutes or whose agent has ended."""
         ended = {r["agent"] for r in self.read("agents") if r.get("kind") == "agent_done"}
         for rq, k in list(self.kar_runs.items()):
-            p, req = k["proc"], k["req"]
+            req = k["req"]
             over = time.time() - k["t0"] > 60 * req["minutes"] + 300
+            if "thread" in k:
+                th = k["thread"]
+                if th.is_alive():
+                    if over or req["agent"] in ended or self.stop_requested():
+                        k["cancel"].set()
+                    continue
+                del self.kar_runs[rq]
+                elapsed_m = round((time.time() - k["t0"]) / 60, 1)
+                holder = k["holder"]
+                try:
+                    rel_dir = str(k["run_dir"].relative_to(ROOT))
+                except ValueError:
+                    rel_dir = str(k["run_dir"])
+                if holder.get("error"):
+                    res = {"rc": 1, "minutes": elapsed_m, "status": "failed",
+                           "log_tail": str(holder["error"])[-2000:], "run_dir": rel_dir}
+                else:
+                    got = holder.get("result") if isinstance(holder.get("result"), dict) else {}
+                    rc = got.get("rc", 0 if got.get("status") == "ok" else 1)
+                    status = got.get("status") or ("ok" if rc == 0 else "failed")
+                    res = {"rc": rc, "minutes": got.get("minutes", elapsed_m), "status": status,
+                           "log_tail": str(got.get("log_tail") or "")[-2000:], "run_dir": rel_dir}
+                    for k2 in ("ref_us", "best_us", "floor_us", "speedup", "candidate"):
+                        if k2 in got and got[k2] is not None:
+                            res[k2] = got[k2]
+                lever = next((r.get("lever") for r in self.read("agents") if r.get("kind") == "agent_start"
+                              and r.get("agent") == req["agent"]), None)
+                self.rec("kar", "kar_verdict", request=rq, agent=req["agent"], **res, task=Path(req["task"]).name,
+                         op=lever or Path(req["task"]).name)
+                continue
+            p = k["proc"]
             if p.poll() is None and (over or req["agent"] in ended or self.stop_requested()):
                 agents.stop(p.pid)
                 continue
