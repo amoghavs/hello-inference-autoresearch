@@ -22,7 +22,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from arc import ledger, signing
+from arc import config_search, ledger, signing
 from arc.serving_auth import auth_headers, serving_auth  # noqa: F401 (the callers' names)
 
 STREAM = "releases"
@@ -55,10 +55,15 @@ def _result(read, phase: str) -> dict | None:
     return done[-1].get("result") if done else None
 
 
+def _confirmed_config(row: dict) -> bool:
+    result = row.get("result") or {}
+    return (row.get("kind") == "config_baseline" and row.get("verdict") == "confirmed"
+            and bool(row.get("commit")) and not result.get("error") and (result.get("fidelity") or {}).get("pass") is not False)
+
+
 def gated_engine(read) -> dict:
-    """The commit to release and the evidence it passed. The last integration gate that passed (signed by the
-    orchestrator, with merges), else the engine phase's commit when the template engine passed its fidelity check.
-    {"commit": None, "why": ...} when nothing passed."""
+    """Release the newest confirmed tuning baseline or signed, merged integration in loop order.
+    Fall back to the template only when it passed fidelity. Never trust a loop integration without its signed gate."""
     gates = [g for g in read("gate") if g.get("kind") == "gate_verdict" and g.get("verdict") in PASSING]
     unsigned = [g.get("request") for g in gates if not signing.verify(g)]
     gates = [g for g in gates if signing.verify(g)]
@@ -66,6 +71,14 @@ def gated_engine(read) -> dict:
     eng = _result(read, "engine") or {}
     fid = eng.get("fidelity") or {}
     base = {"unsigned_ignored": unsigned}
+    for row in reversed(read("loop")):
+        if integ and row.get("kind") == "integration" and row.get("commit") == integ[-1]["commit"]:
+            break
+        if _confirmed_config(row):
+            # A gate may have been persisted just before an interruption, without its loop row.
+            if integ and row.get("t") and integ[-1].get("t") and row["t"] < integ[-1]["t"]:
+                break
+            return {**base, "commit": row["commit"], "source": f"config_baseline ({row.get('key')})", "gate": row}
     if integ:
         g = integ[-1]
         return {**base, "commit": g["commit"], "source": f"integration gate {g.get('request')}", "gate": g}
@@ -81,10 +94,11 @@ def gated_engine(read) -> dict:
 
 def measured_config(read, commit: str) -> dict | None:
     """The engine config as the gate's job ran it at this commit (resin_app's defaults, the registry's drafter and
-    arc_engine.json, resolved): what the release serves. From the integration record, else the engine phase."""
+    arc_engine.json, resolved): what the release serves. From the accepted loop measurement, else the engine phase."""
     for r in reversed(read("loop")):
-        if r.get("kind") in ("integration", "layout_baseline") and r.get("commit") == commit and (r.get("result") or {}).get("engine_config"):
-            return r["result"]["engine_config"]
+        if r.get("commit") == commit and (r.get("kind") in ("integration", "layout_baseline") or _confirmed_config(r)):
+            if measured := (r.get("result") or {}).get("engine_config"):
+                return measured
     eng = _result(read, "engine") or {}
     return eng.get("engine_config") if eng.get("engine_commit") == commit else None
 
@@ -108,6 +122,20 @@ def build(rid: str, spec, read, launcher_commit: str | None = None) -> dict:
                  "line": engine_line(rid, spec), "dry": bool(spec.dry_run)}
     if not commit:
         return {**rec, "version": None}
+    # A revert changes HEAD without changing its tree. Never substitute a checkout from another run.
+    ref = f"refs/heads/run/{rid}/integration"
+    head = _git("rev-parse", "--verify", "--quiet", ref)
+    selected = _git("rev-parse", "--verify", "--quiet", f"{commit}^{{tree}}")
+    current = _git("rev-parse", "--verify", "--quiet", f"{head}^{{tree}}") if head else None
+    rec.update(integration_head=head, release_tree=selected, integration_tree=current,
+               integration_tree_match=(selected == current if selected and current else None))
+    if not selected or (head and not current):
+        return {**rec, "deployable": False, "version": None, "why": "could not resolve the release or integration tree"}
+    if head and current != selected:
+        return {**rec, "deployable": False, "version": None, "engine_commit": commit,
+                "why": f"release tree at {commit[:12]} diverges from integration HEAD {head[:12]}"}
+    if not head:
+        rec["integration_warning"] = f"{ref} unavailable; release tree not compared with integration HEAD"
     settings_txt = _git("show", f"{commit}:arc_engine.json")
     try:
         settings = json.loads(settings_txt) if settings_txt else {}
@@ -117,6 +145,12 @@ def build(rid: str, spec, read, launcher_commit: str | None = None) -> dict:
     if not measured:
         return {**rec, "deployable": False, "version": None,
                 "why": f"the engine config the gate measured at {commit[:12]} is not on record"}
+    # serve_app passes measured_config straight to the worker. Keep the committed settings in native form.
+    measured = config_search.upstream_view(measured)
+    missing = [k for k in ("context", "max_batch", "chunk", "gmu") if measured.get(k) is None]
+    if missing and not spec.dry_run:
+        return {**rec, "deployable": False, "version": None, "measured_config": measured,
+                "why": f"serve_app requires measured engine settings: {', '.join(missing)}"}
     identity = {
         "model": spec.model,
         "checkpoint_revision": weights.get("revision") or spec.revision,
@@ -173,7 +207,8 @@ def adopt(rid: str, spec, res: dict, commit: str, *, by: str, why: str) -> dict:
     v = version_id(identity)
     return {"run": rid, "deployable": True, "why": None, "line": engine_line(rid, spec), "dry": bool(spec.dry_run),
             "version": v, **identity, "launcher_commit": launcher, "gates": [], "adopted": {"by": by, "why": why},
-            "source": f"adopted by {by}, measured but not gated: {why}", "measured_config": measured,
+            "source": f"adopted by {by}, measured but not gated: {why}",
+            "measured_config": config_search.upstream_view(measured),
             "template_fidelity": {k: (res.get("fidelity") or {}).get(k) for k in ("pass", "kl_k3_mean", "top1_agree")},
             "unsigned_gates_ignored": [],
             "serving": {"auth": "modal_proxy", "eos": "model recipe (stops at end of sequence)",
@@ -197,7 +232,7 @@ def with_settings(rel: dict, measured: dict, settings: dict, *, source: str, gat
     v = version_id(identity)
     return {"run": run, "deployable": True, "why": None, "line": rel["line"], "dry": rel.get("dry", False),
             "version": v, **identity, "launcher_commit": launcher, "source": source, "gates": gates,
-            "measured_config": measured, "template_fidelity": rel.get("template_fidelity"),
+            "measured_config": config_search.upstream_view(measured), "template_fidelity": rel.get("template_fidelity"),
             "unsigned_gates_ignored": [], "parent_version": rel["version"],
             "serving": {**(rel.get("serving") or {}), "app": app_for(v)}}
 

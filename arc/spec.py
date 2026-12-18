@@ -380,6 +380,8 @@ class Fidelity(BaseModel):
     # harmless change fails the gate at most eval_alpha of the time at accuracy_tol (docs/evals.md), capped at the
     # full test split. A smaller size is kept only with accuracy_accept_small; without it the safe size is used.
     accuracy_n: int | None = Field(None, ge=1)
+    accuracy_escalate_n: int | None = Field(None, ge=1, le=1319)
+    accuracy_escalate_min_p: float = Field(0.01, ge=0, le=1)
     # The quality rule (the owner's, Dec 3 2026): a candidate's benchmark score may be at most this far below the
     # reference's on the same questions (0.01: one point, the owner 2026-12-04; was 0.005). KL, top-1 and parity are reported, with an alert
     accuracy_tol: float = Field(0.01, ge=0, le=1)
@@ -685,6 +687,7 @@ class RunSpec(BaseModel):
                         "accounting"] | None = None
     # no loop round starts after this many (verdict "max_rounds"); None: only the stopping rule, budget or timeline end it
     max_rounds: int | None = Field(None, ge=1, le=10_000)
+    integration_confirm_repeats: int = Field(1, ge=1)  # candidate measurements including the initial gate
     # "v0": only V0_PHASES, the engine measured with V0_ENGINE (docs/researcher_spec.md); "v0.5" and "v1": their own phases
     # (STAGE_PHASES); "v2": only V2_PHASES, the kernel loop alone changes the engine, engine jobs carry no load
     # (docs/v2_deepseek.md); "v3": only V3_PHASES, the overhead loop on (docs/v3_overheads.md); "full": every phase but the

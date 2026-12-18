@@ -320,10 +320,16 @@ def job_reference(rid: str, spec: RunSpec, p: dict) -> dict:
     ref = vllm_app.reference_hf if p.get("ref_engine") == "transformers" else vllm_app.reference
     from arc import fixed_benchmark
     own = fixed_benchmark.oracle_server(spec.model) if ref is vllm_app.reference else {}  # the model's own serving args
+    first_n = spec.fidelity.gsm8k_n()
+    target = spec.fidelity.accuracy_escalate_n if spec.fidelity.accuracy_eval == "gsm8k" and not p.get("skip_gsm") else None
+    full_n = max(first_n, target or 0)
+    if full_n > first_n:
+        own = {**own, "gsm_prefix_n": first_n}
+    if ref is vllm_app.reference:
+        own = {**own, "evals": [{"name": e.name, "rows": e.rows(HOME)} for e in spec.fidelity.evals]}
     res = _call(vllm_app.app, ref, m["repo"], m["revision"], spec.hardware.count, m["context"], _prompts(),
-                int(p.get("k", 20)), int(p.get("max_prompt_tokens", 40_000)), spec.fidelity.gsm8k_n(),
-                int(p.get("gsm_max_tokens", 2048)), bool(p.get("ab", True)), bool(p.get("skip_gsm", False)),
-                evals=[{"name": e.name, "rows": e.rows(HOME)} for e in spec.fidelity.evals], **own)
+                int(p.get("k", 20)), int(p.get("max_prompt_tokens", 40_000)), full_n,
+                int(p.get("gsm_max_tokens", 2048)), bool(p.get("ab", True)), bool(p.get("skip_gsm", False)), **own)
     d = _artifacts(rid, app_job("reference", p))  # a reference measured again (job_suffix) keeps the first one's files
     _keep(d, res)
     res["oracle_file"] = str((d / "oracle.json").relative_to(HOME))
@@ -451,7 +457,19 @@ def _ran_other(asked: dict, ran: dict | None) -> str | None:
             f"{asked.get('label') or asked.get('source')} layout's {', '.join(f'{k} {asked.get(k) or 1}' for k in diff)}")
 
 
+def _gate_gsm(gsm: dict, spec: RunSpec, p: dict) -> dict:
+    """Slice every paired column together. Never silently score a partial second stage."""
+    n = int(p.get("accuracy_n") or spec.fidelity.gsm8k_n())
+    columns = ("prompt_ids", "golds", "ref_correct")
+    if n < 1 or any(len(gsm.get(k) or []) < n for k in columns):
+        raise ValueError(f"GSM8K reference does not have {n} paired rows")
+    return {**gsm, **{k: gsm[k][:n] for k in (*columns, "ref_texts") if k in gsm},
+            "n": n, "paired": True, "accuracy_only": bool(p.get("accuracy_only"))}
+
+
 def job_resin(rid: str, spec: RunSpec, p: dict) -> dict:
+    if p.get("accuracy_only"):
+        p = {**p, "conc": [], "profile": False, "diagnostic": False}
     conc = [int(c) for c in (p.get("conc") if p.get("conc") is not None else spec.workload.conc)]
     duration = int(p.get("duration_s") or spec.workload.duration)
     locked = _resin_locked(spec, p, conc)  # first, before anything is read or started
@@ -513,9 +531,16 @@ def job_resin(rid: str, spec: RunSpec, p: dict) -> dict:
         if not locked and (p.get("oracle_file") or not p.get("skip_accuracy")):
             return {"error": "forced acceptance (synthetic_al) can't run with the gate's checks"}
         overrides = {**overrides, "synthetic_al": float(p["synthetic_al"])}
-    oracle_files, gsm, evals = _load_oracle(p["oracle_file"]) if p.get("oracle_file") else ({}, {}, {})
+    if p.get("accuracy_only"):
+        # No fidelity arrays, auxiliary evals, step profiling or performance loads.
+        path = (HOME / p["oracle_file"]).with_name("gsm8k.json")
+        oracle_files, gsm, evals = {}, json.loads(path.read_text()), {}
+    else:
+        oracle_files, gsm, evals = _load_oracle(p["oracle_file"]) if p.get("oracle_file") else ({}, {}, {})
     if p.get("skip_accuracy"):
         gsm, evals = {}, {}
+    elif p.get("accuracy_only") or (gsm and spec.fidelity.accuracy_eval == "gsm8k" and spec.fidelity.accuracy_escalate_n):
+        gsm = _gate_gsm(gsm, spec, p)
     if p.get("overhead_ab"):  # the recorder's overhead A/B: the reference's GSM8K prompts only as text, no gate checks
         oracle_files, evals = {}, {}
     if p.get("engine_config"):  # a config-search point (arc/config_search.py): {"max_batch": 128, ...}
@@ -722,8 +747,8 @@ def job_profile_prompts(rid: str, spec: RunSpec, p: dict) -> dict:
 
 def job_profile(rid: str, spec: RunSpec, p: dict) -> dict:
     """The profile phase (docs/profile_phase.md): the planned scenarios on one engine start, recorded on every GPU, and a
-    record per scenario under runs/<rid>/profile/<tag>/ plus a ledger line (stream profile). The plan is checked against
-    the owner's situations before any app starts.
+    record per scenario under runs/<rid>/profile/<tag>/. Return scenario_records for the orchestrator to anchor in the
+    profile stream. The plan is checked against the owner's situations before any app starts.
 
     params: {spec, timeout_s, job ("A"..."D", the plan's job), tag, context?, max_batch?, long_tokens?, dtypes?, steps?,
              setting?, layout?, resin_src?, engine_config?, limit_s?, roofline? (v0.5's roofline.json), loads? (extra
@@ -780,6 +805,7 @@ def job_profile(rid: str, spec: RunSpec, p: dict) -> dict:
     split = {"attn_dp": dep.get("attn_dp"), "cp": dep.get("cp"), "tp": dep.get("attn_tp"), "ep": dep.get("ep"),
              "chunk": (dep.get("settings") or {}).get("chunk")}
     roof = Path(p["roofline"]) if p.get("roofline") else None
+    out["scenario_records"] = []
     for rec in pr.get("records") or []:
         sid = rec["scenario"]["id"]
         rec["windows"] = [{**w, "recorded": by_window.get(w.get("k"))} if w else w for w in rec.get("windows") or []]
@@ -787,9 +813,9 @@ def job_profile(rid: str, spec: RunSpec, p: dict) -> dict:
         if rec.get("sites_window"):  # which code launched each kernel (graphs off); sites only, never per-step times
             rec["sites"] = (by_window.get(rec["sites_window"].get("k")) or {}).get("sites")
         (d / f"{sid}.json").write_text(json.dumps(rec, indent=1, default=str))
-        ledger.append(rid, "profile", {"kind": "profile_scenario", "tag": tag, "scenario": sid, "app_id": res.get("app_id"),
-                                       "file": str((d / f"{sid}.json").relative_to(ledger.ROOT)), "error": rec.get("error"),
-                                       "measured": "milliseconds per step by kernel group, every GPU; see the file"})
+        out["scenario_records"].append({"scenario": sid, "file": str((d / f"{sid}.json").relative_to(ledger.ROOT)),
+                                        "error": rec.get("error"),
+                                        "measured": "milliseconds per step by kernel group, every GPU; see the file"})
     out["records"] = sorted(p.name for p in d.glob("*.json"))
     out["analysis_error"] = pr.get("analysis_error")
     if pr.get("tool_outputs"):

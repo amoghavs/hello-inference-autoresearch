@@ -79,8 +79,9 @@ def test_phase1_sol_watch_fires_on_flat_traffic_and_escalates_to_code_evolution(
     assert props[0]["action"] == "launch_code_evolution"
 
 
-def test_phase2_architect_offline_replay_on_pre_turbo_r18_and_valley_crossing(tmp_path: Path):
+def test_phase2_architect_offline_replay_on_pre_turbo_r18_and_valley_crossing(tmp_path: Path, monkeypatch):
     """Chief Architect independently diagnoses pre-turbo R18 bottlenecks & crosses the prefix-cache valley."""
+    monkeypatch.setattr(architect.ledger, "ROOT", tmp_path)
     base_r18 = {
         "points": [
             {"conc": 1, "tput_per_gpu": 1953.0, "p90_intvty": 256.11, "p50_ttft": 0.18, "p90_ttft": 0.21, "cache_hit_rate": 0.0, "acceptance_length": 2.09},
@@ -208,7 +209,9 @@ def test_phase3_meta_learner_playbooks_promotion_and_rule_self_update(tmp_path: 
         playbooks_path=pb_path,
     )
     assert len(rep["promoted_playbooks"]) == 1
-    assert rule_engine.get_rule("architect_plateau_rounds", path=rules_path) == 1
+    plateau = next(u for u in rep["rule_updates"] if u["rule_id"] == "architect_plateau_rounds")
+    assert not plateau["accepted"] and plateau["gate"]["reason"] == "no_evaluator"
+    assert rule_engine.get_rule("architect_plateau_rounds", path=rules_path) == 2
     assert rule_engine.get_rule("throttle_micro_kernels_under_macro_blockers", path=rules_path) is True
 
     # Confirm promoted playbook is persisted in JSON store
@@ -220,6 +223,9 @@ def test_neon_agy_worker_backend_and_stream_parser(tmp_path: Path, monkeypatch) 
     from arc import agents, sandbox
 
     monkeypatch.delenv("ARC_AGENT_BACKEND", raising=False)
+    binary = tmp_path / "agy"
+    binary.touch()  # test backend selection independently of installed developer CLIs
+    monkeypatch.setattr(agents, "agy_binary", lambda: str(binary))
     assert agents.active_backend() == "agy"
 
     settings_p = agents.agy_settings_file(tmp_path / "ro.json", read_only=True, clone=tmp_path / "clone")

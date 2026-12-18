@@ -304,7 +304,7 @@ def _gsm_inputs(tok, n: int, ctx: int, max_tokens: int) -> tuple[list[dict], lis
 def reference(repo: str, revision: str | None, tp: int, ctx: int, prompts: list[dict], k: int = 20,
               max_prompt_tokens: int = 40_000, gsm_n: int = 200, gsm_max_tokens: int = 2048, ab: bool = True,
               skip_gsm: bool = False, evals: list[dict] | None = None, serve_extra: list[str] | None = None,
-              serve_env: dict | None = None) -> dict:
+              serve_env: dict | None = None, gsm_prefix_n: int | None = None) -> dict:
     """Oracle + accuracy on the reference engine. Returns the oracle rows and GSM8K prompts as files (bytes).
     serve_extra / serve_env: the model's own serving arguments from its recipe, without its drafter or per-load limits
     (arc/fixed_benchmark.py oracle_server), for a model vLLM serves only with them."""
@@ -379,6 +379,9 @@ def reference(repo: str, revision: str | None, tp: int, ctx: int, prompts: list[
         acc["seconds"] = round(time.time() - tg, 1)
         acc["truncated"] = sum(f == "length" for _, f in outs)
         meta["accuracy"] = {k2: v for k2, v in acc.items() if k2 != "correct"}
+        if gsm_prefix_n:
+            meta["accuracy_full"] = acc
+            meta["accuracy"] = gsm8k.score(golds[:gsm_prefix_n], texts[:gsm_prefix_n])
         print(f"[reference] gsm8k {acc['acc']} on {acc['n']} ({acc['truncated']} truncated)", flush=True)
         files["gsm8k.json"] = json.dumps({"n": len(gsm), "max_tokens": gsm_max_tokens, "prompt_ids": g_ids,
                                           "golds": golds, "ref_correct": acc["correct"],
@@ -452,7 +455,7 @@ def reference(repo: str, revision: str | None, tp: int, ctx: int, prompts: list[
 def reference_hf(repo: str, revision: str | None, tp: int, ctx: int, prompts: list[dict], k: int = 20,
                  max_prompt_tokens: int = 40_000, gsm_n: int = 200, gsm_max_tokens: int = 2048, ab: bool = True,
                  skip_gsm: bool = False, row_tokens: int = 16_384, ab_budget: int = 32_768,
-                 gsm_batch: int = 32) -> dict:
+                 gsm_batch: int = 32, gsm_prefix_n: int | None = None) -> dict:
     """The oracle and accuracy on Hugging Face Transformers (hf_ref), for a model no vLLM build loads; the same files
     as `reference`. A row is at most row_tokens long (its logits exist at once); pass B re-scores the rows padded
     together in batches of at most ab_budget tokens, the reference's own noise band. More than one GPU: the model is
@@ -501,6 +504,9 @@ def reference_hf(repo: str, revision: str | None, tp: int, ctx: int, prompts: li
     acc["seconds"] = round(time.time() - tg, 1)
     acc["truncated"] = sum(f == "length" for _, f in outs)
     meta["accuracy"] = {k2: v for k2, v in acc.items() if k2 != "correct"}
+    if gsm_prefix_n:
+        meta["accuracy_full"] = acc
+        meta["accuracy"] = gsm8k.score(golds[:gsm_prefix_n], texts[:gsm_prefix_n])
     print(f"[reference_hf] gsm8k {acc['acc']} on {acc['n']} ({acc['truncated']} truncated)", flush=True)
     files["gsm8k.json"] = json.dumps({"n": len(gsm), "max_tokens": gsm_max_tokens, "prompt_ids": g_ids,
                                       "golds": golds, "ref_correct": acc["correct"],

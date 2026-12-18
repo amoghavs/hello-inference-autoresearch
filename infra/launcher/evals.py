@@ -284,21 +284,21 @@ def min_rows(tol: float, alpha: float, discord: float = HARMLESS_DISCORD, cap: i
     RULE at level alpha; None when no size up to `cap` does (a tolerance of 0 fails about half of all harmless
     changes at any n)."""
     target = alpha if target is None else target
-    if tol <= 0:
+    if tol <= 0 or cap < 1:
         return None
-    hi = 16
-    while harmless_fail_rate(hi, tol, alpha, discord) > target:
-        if hi >= cap:
-            return None
-        hi = min(2 * hi, cap)
-    lo = hi // 2 + 1 if hi > 16 else 1
-    while lo < hi:  # the rate falls with n apart from small steps where the binomials are discrete
-        mid = (lo + hi) // 2
-        if harmless_fail_rate(mid, tol, alpha, discord) <= target:
-            hi = mid
-        else:
-            lo = mid + 1
-    return lo
+    # The rate rises *within* a fixed loss allowance and drops when another loss is
+    # allowed. Binary search on n can skip a passing tooth, even at the cap. Start
+    # at the usual 16-row pilot (not a spuriously safe one-question benchmark),
+    # then visit each new allowance in order. Check both parities for high discord.
+    step = tol + 1e-12  # same rounding as by_tol in harmless_fail_rate
+    n = min(16, cap)
+    while n <= cap:
+        if harmless_fail_rate(n, tol, alpha, discord) <= target:
+            return n
+        if discord > .5 and n < cap and harmless_fail_rate(n + 1, tol, alpha, discord) <= target:
+            return n + 1
+        n = max(n + 1, math.ceil((math.floor(n * step) + 1) / step))
+    return None
 
 
 def size_check(name: str, n: int, tol: float, alpha: float, discord: float = HARMLESS_DISCORD,

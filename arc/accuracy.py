@@ -26,11 +26,26 @@ def _num(x) -> bool:
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
 
 
+def needs_escalation(check: dict, escalate_n: int | None, min_p: float = .01) -> bool:
+    """A paired failure can justify a larger sample, never a looser tolerance."""
+    p = check.get("p_value")
+    if escalate_n is None or check.get("pass") is not False or p is None:
+        return False
+    try:
+        return (int(check.get("n") or 0) < escalate_n and float(p) > min_p
+                and int(check.get("errors") or 0) == 0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def _score(name: str, said: str, cand: dict | None, ref: dict | None, base: dict | None, tol: float) -> dict:
     """One benchmark: the candidate's score against the reference's on the same questions."""
     cand, ref = cand or {}, ref or {}
     out = {"eval": name, "n": cand.get("n"), "acc": cand.get("acc"), "ref_acc": ref.get("acc"),
            "base_acc": (base or {}).get("acc"), "allowed_drop": tol, "rule": RULE, "pass": False}
+    errors = int(cand.get("errors") or 0) + int(ref.get("errors") or 0)
+    if errors > 0:
+        return {**out, "errors": errors, "why": f"{name}: transport errors invalidate the comparison"}
     if not (_num(ref.get("acc")) and ref.get("n")):
         return {**out, "why": f"{name}: cannot pass: the reference has no score on it to compare with"}
     if not (_num(cand.get("acc")) and cand.get("n")):
@@ -103,6 +118,17 @@ def gsm8k_size(spec, measured: int | None = None) -> dict:
     return d
 
 
+def _nonfinite(value, path: str = ""):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield from _nonfinite(v, f"{path}.{k}" if path else str(k))
+    elif isinstance(value, (list, tuple)):
+        for i, v in enumerate(value):
+            yield from _nonfinite(v, f"{path}[{i}]")
+    elif isinstance(value, float) and not math.isfinite(value):
+        yield path, value
+
+
 def broken_output(res: dict, ref: dict | None) -> list[str]:
     """What makes a candidate's outputs broken whatever its score: NaN logprobs, answers that are empty where the
     reference's are not, a benchmark it answered nothing on, a load that produced no tokens, a failed leak probe."""
@@ -110,13 +136,17 @@ def broken_output(res: dict, ref: dict | None) -> list[str]:
     fid = res.get("fidelity") or {}
     if fid.get("nan_positions"):
         out.append(f"NaN logprobs at {fid['nan_positions']} positions the reference scored")
-    nan = sorted(k for k, v in fid.items() if isinstance(v, float) and math.isnan(v)) if fid.get("tokens") != 0 else []
-    if nan:
-        out.append(f"NaN in the fidelity numbers ({', '.join(nan)})")
+    if fid and fid.get("tokens") == 0:
+        out.append("no tokens scored for fidelity")
+    for path, value in _nonfinite(fid):
+        label = "NaN" if math.isnan(value) else "Infinity"
+        out.append(f"{label} in the fidelity numbers ({path})")
     theirs = {e.get("eval"): e for e in [ref.get("accuracy") or {}, *(ref.get("evals") or [])]}
     for e in [res.get("accuracy") or {}, *(res.get("evals") or [])]:
-        name, n, empty = e.get("eval") or "gsm8k", e.get("n") or 0, e.get("empty") or 0
+        name, n, empty = e.get("eval") or "gsm8k", int(e.get("n") or 0), e.get("empty") or 0
         before = (theirs.get(e.get("eval")) or {}).get("empty") or 0
+        if int(e.get("errors") or 0) > 0:
+            out.append(f"{name}: {e['errors']} transport errors")
         if _num(e.get("acc")) is False and e.get("acc") is not None:
             out.append(f"{name}: its score is not a number")
         if n and (e.get("no_answer") == n or empty == n):
@@ -124,7 +154,7 @@ def broken_output(res: dict, ref: dict | None) -> list[str]:
         elif empty > before:
             out.append(f"{name}: {empty} empty answers (the reference has {before})")
     for p in res.get("points") or []:
-        if p.get("requests") and p.get("output_tokens") == 0:
+        if p.get("output_tokens") == 0 or p.get("total_output") == 0:
             out.append(f"no output tokens under load at c{p.get('conc')}")
     probe = res.get("leak_probe")
     if isinstance(probe, dict) and probe.get("pass") is False:

@@ -1139,7 +1139,8 @@ def run_rank(rank: int, port: int | None, cfg: dict) -> None:
             ref_ok = g.get("ref_correct") or []
             if ref_ok:
                 acc["agree_with_ref"] = round(sum(a == b for a, b in zip(acc["correct"], ref_ok)) / len(ref_ok), 4)
-            acc.pop("correct", None)
+            if not g.get("paired"):
+                acc.pop("correct", None)
             acc["seconds"] = round(time.time() - ta, 1)
             acc["truncated"] = sum(len(o) >= int(g.get("max_tokens", 2048)) for o in outs)
             # the greedy token ids of every answer, in prompt order: two runs with the same digest decoded the same bits
@@ -1150,6 +1151,12 @@ def run_rank(rank: int, port: int | None, cfg: dict) -> None:
             acc["output_tokens"] = sum(len(o) for o in outs)
             result["accuracy"] = acc
             print(f"[worker] gsm8k {acc['acc']} on {acc['n']}", flush=True)
+        if g.get("accuracy_only"):
+            save()
+            tier_report.stop()
+            engine.close()
+            status(st, state="done", ready_s=result["ready_s"])
+            return
         # the other evals (infra/launcher/evals.py): the reference's prompt ids, greedy, scored row by row
         for es in (cfg.get("evals") or {}).get("sets") or []:
             ta = time.time()

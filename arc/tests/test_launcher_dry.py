@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import re
 import subprocess
 import sys
@@ -25,16 +26,20 @@ def home(tmp_path_factory) -> Path:
     tmp = tmp_path_factory.mktemp("arc")
     clone = tmp / "repo"
     subprocess.run(["git", "clone", "-q", "--shared", str(REPO), str(clone)], check=True)
-    for rel in ("arc", "web", "infra"):  # the working tree's current code, committed or not
-        subprocess.run(["cp", "-r", str(REPO / rel), str(clone)], check=True)
-    subprocess.run(["git", "-C", str(clone), "add", "-A", "arc", "web", "infra"], check=True)
+    for rel in ("arc", "app", "infra"):  # the working tree's current code, committed or not
+        shutil.copytree(REPO / rel, clone / rel, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("logs", "__pycache__", "node_modules"))
+    subprocess.run(["git", "-C", str(clone), "add", "-A", "arc", "app", "infra"], check=True)
     subprocess.run(["git", "-C", str(clone), "-c", "user.name=ci", "-c", "user.email=ci@localhost", "commit", "-qm",
                     "ci snapshot", "--allow-empty"], check=True)
     return clone
 
 
 def _env(home: Path) -> dict:
-    return {**os.environ, "ARC_HOME": str(home), "ARC_WT_ROOT": str(home.parent / "wt"), "PYTHONPATH": str(home),
+    # Keep optional dependency roots, never import the source checkout in place of the clone.
+    extras = [d for d in os.environ.get("PYTHONPATH", "").split(os.pathsep) if d and Path(d).resolve() != REPO]
+    return {**os.environ, "ARC_HOME": str(home), "ARC_WT_ROOT": str(home.parent / "wt"),
+            "PYTHONPATH": os.pathsep.join([str(home), *extras]),
             "ARC_ANCHOR_HOME": str(home.parent / "anchors")}
 
 

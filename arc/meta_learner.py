@@ -25,6 +25,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 import time
 from pathlib import Path
@@ -318,6 +319,13 @@ def promote_discovery(
     return entry
 
 
+def speed_regression(v: dict) -> bool:
+    """Only material, unblocked speed losses are evidence against the optimization."""
+    delta = (v.get("perf") or {}).get("delta_pct")
+    return (v.get("verdict") == "rejected" and not v.get("blocked") and not v.get("review_fix")
+            and isinstance(delta, (float, int)) and math.isfinite(delta) and delta <= -3.0)
+
+
 def retrospect_round(
     *,
     rid: str,
@@ -341,7 +349,7 @@ def retrospect_round(
     for v in verdicts:
         delta = float(((v.get("perf") or {}).get("delta_pct")) or 0.0)
         pb_id = v.get("playbook_id")
-        if pb_id:
+        if pb_id and (v.get("verdict") == "confirmed" or speed_regression(v)):
             record_playbook_outcome(
                 str(pb_id),
                 confirmed=(v.get("verdict") == "confirmed"),
@@ -393,7 +401,8 @@ def retrospect_round(
             "kind": "rule_audit",
             "rule_id": "throttle_micro_kernels_under_macro_blockers",
             "accepted": upd.get("accepted"),
-            "summary": f"Enforced micro-kernel throttling under macro blockers ({len(k_wins)}/{len(k_attempts)} recent kernel wins)",
+            "summary": (f"Micro-kernel throttling under macro blockers: {len(k_wins)}/{len(k_attempts)} recent "
+                        f"kernel wins; rule update {'accepted' if upd.get('accepted') else 'declined'}"),
         })
 
     # 3. Audit valley-crossing effectiveness: if any candidate hit valley_staged, ensure rule remains active
@@ -430,9 +439,11 @@ def retrospect_round(
         )
         rule_updates.append(upd)
         actions.append({
-            "kind": "rule_tightened",
+            "kind": "rule_tightened" if upd.get("accepted") else "rule_audit",
             "rule_id": "architect_plateau_rounds",
-            "summary": f"Tightened architect_plateau_rounds -> 1 after {plateau} plateau rounds",
+            "accepted": upd.get("accepted"),
+            "summary": (f"Tightened architect_plateau_rounds -> 1 after {plateau} plateau rounds" if upd.get("accepted")
+                        else f"Kept architect_plateau_rounds: {upd['gate'].get('reason') or upd['reason']}"),
         })
 
     report = {

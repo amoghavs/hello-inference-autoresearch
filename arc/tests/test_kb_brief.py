@@ -190,7 +190,7 @@ def test_the_plan_carries_general_findings_filtered_by_the_models_features():
     assert not [k for k in j["knowledge"] if k["id"].startswith(("agentx-dsv41", "vllm-h200", "resin-inkling2"))]
 
 
-def test_agent_start_records_the_finding_ids_its_brief_carried(monkeypatch):
+def test_agent_start_records_the_finding_ids_its_brief_carried(monkeypatch, tmp_path):
     """The ledger's agent_start record names, in `kb`, every finding the agent's brief showed (the run page reads it)."""
     from types import SimpleNamespace
 
@@ -201,6 +201,7 @@ def test_agent_start_records_the_finding_ids_its_brief_carried(monkeypatch):
     o.spec = RunSpec.model_validate({"model": "Qwen/Qwen3-30B-A3B-Instruct-2507",
                                      "hardware": {"gpu": "H200", "count": 1}})
     o._cfg_v, o.rid, o.mock_agents = QWEN3_30B_A3B, "r", True
+    o.dir, o.meter = tmp_path, SimpleNamespace(cap_for=lambda name: o.spec.lanes.max_agent_usd)
     o.workload_regime, o.latest_rows, o.read = (lambda: None), (lambda: []), (lambda stream: [])
     o.result, o.gsm8k_n, o.proxy_socket = (lambda phase: None), (lambda: 1319), (lambda name: None)
     o.steer = SimpleNamespace(brief_section=lambda *a, **k: "")
