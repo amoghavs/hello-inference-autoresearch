@@ -11,6 +11,7 @@ Everything that comes from the agent (the request, its spool files, the commit's
 from __future__ import annotations
 
 import hashlib
+import importlib
 import io
 import json
 import math
@@ -428,6 +429,12 @@ def verify(rec: dict, pub_hex: str) -> bool:
         return False
 
 
+def custom_gpu_job_module() -> str | None:
+    """Optional pluggable GPU-job driver module (`ARC_GPU_JOB_MODULE`), exposing `run_gpu_job(params, job_dir, live_dir)`."""
+    mod = os.environ.get("ARC_GPU_JOB_MODULE", "").strip()
+    return mod or None
+
+
 class JobRun(threading.Thread):
     """One job's lease and driver process, on a thread of its own so the run's jobs proceed in parallel. It writes
     nothing to the ledger: the orchestrator's main thread records the start and the verdict."""
@@ -470,7 +477,54 @@ class JobRun(threading.Thread):
         finally:
             self.t_end = time.time()
 
+    def _drive_custom(self, mod_name: str, params: dict) -> None:
+        self.t_lease = time.time()
+        live_dir = Path(params.get("live_dir") or (self.dir / "live"))
+        live_dir.mkdir(parents=True, exist_ok=True)
+        done = threading.Event()
+
+        def _watch() -> None:
+            while not done.wait(self.poll_s):
+                if not self.cancel_why:
+                    if self.should_stop():
+                        self.cancel("stopped")
+                    elif self.lease and self.should_yield():
+                        self.cancel("yield")
+
+        watcher = threading.Thread(target=_watch, daemon=True, name=f"job-watch-{self.req['request']}")
+        watcher.start()
+        try:
+            with open(self.dir / "driver.log", "ab") as log:
+                log.write(f"[gpu_jobs] dispatching {self.req['request']} to {mod_name}.run_gpu_job\n".encode())
+            mod = importlib.import_module(mod_name)
+            fn = getattr(mod, "run_gpu_job")
+            res = fn(params, self.dir, live_dir)
+            if isinstance(res, dict):
+                (self.dir / "result.json").write_text(json.dumps(res, indent=1, default=str))
+            self.rc = 0
+        except Exception as e:  # noqa: BLE001
+            err = f"{type(e).__name__}: {e}"[:2000]
+            self.error = err[:300]
+            if not (self.dir / "result.json").is_file():
+                (self.dir / "result.json").write_text(json.dumps({"error": err}, indent=1))
+            with open(self.dir / "driver.log", "ab") as log:
+                log.write(f"[gpu_jobs] custom driver error: {err}\n".encode())
+            self.rc = 1
+        finally:
+            done.set()
+            watcher.join(timeout=2.0)
+
     def _drive(self) -> None:
+        mod_name = custom_gpu_job_module()
+        params = getattr(self, "params", None)
+        if params is None and (self.dir / "params.json").is_file():
+            try:
+                params = json.loads((self.dir / "params.json").read_text())
+            except (OSError, ValueError):
+                params = None
+        if mod_name and (params is None or params.get("backend") != "local"):
+            self._drive_custom(mod_name, params or {})
+            return
         self.t_lease = time.time()
         with open(self.dir / "driver.log", "ab") as log:
             p = subprocess.Popen(self.argv, cwd=str(ROOT), stdout=log, stderr=subprocess.STDOUT,
@@ -504,4 +558,4 @@ def keep_aside(p: Path) -> None:
 
 __all__ = ["Invalid", "OverBudget", "validate", "snapshot_spool", "snapshot_commit", "pack", "limits",
            "unpack_outputs", "sign", "verify", "publish_key", "settings", "request_sha256", "inputs_sha256",
-           "cache_volume", "keep_aside", "tail_bytes", "touch_nofollow", "JobRun"]
+           "cache_volume", "keep_aside", "tail_bytes", "touch_nofollow", "custom_gpu_job_module", "JobRun"]
