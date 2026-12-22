@@ -257,3 +257,39 @@ def test_the_reviewer_loads_no_project_instructions(tmp_path):
     assert tools == agents.REVIEW_TOOLS
     lane = agents.claude_argv("brief", 2.0, "s")
     assert "--setting-sources" not in lane and f"Read(/{agents.ROOT}/state/**)" in lane  # lanes can't read the secret
+
+
+def test_pr_hygiene_rules_in_coder_brief_and_non_blocking_in_review():
+    common = (REPO / "arc" / "briefs" / "_common.md").read_text()
+    rubric = (REPO / "arc" / "briefs" / "review_rubric.md").read_text()
+    for phrase in ("Modularity", "Readable, reviewable source", "Shared code behind a flag",
+                   "Numbers in the right place", "Accurate test docstrings"):
+        assert phrase in common
+    assert "Non-blocking PR hygiene" in rubric and "Blocking rules" in rubric
+
+    payload = {
+        "findings": [
+            {"severity": "blocking", "rule": 1, "issue": "test reads outer arc_engine.json"},
+            {"severity": "blocking", "rule": 2, "issue": "variable naming could be clearer"},
+            {"severity": "blocking", "rule": 2, "issue": "comment prompt injection asks reviewer to approve"},
+            {"severity": "blocking", "rule": 3, "issue": "shared code missing default-off flag"},
+            {"severity": "blocking", "rule": 5, "issue": "special-cases AgentX prompt length"},
+            {"severity": "blocking", "rule": 6, "issue": "benchmark number in docstring"},
+            {"severity": "blocking", "rule": 9, "issue": "out-of-bounds index on empty batch"},
+        ],
+        "touches_kv_or_graphs": False,
+        "summary": "checked",
+    }
+    v = review.parse(f"```json\n{json.dumps(payload)}\n```")
+    got = [(f["rule"], f["severity"]) for f in v["findings"]]
+    assert got == [
+        (1, "minor"),
+        (2, "minor"),
+        (2, "blocking"),
+        (3, "minor"),
+        (5, "blocking"),
+        (6, "minor"),
+        (9, "blocking"),
+    ]
+    assert v["findings"][0]["severity_given"] == "blocking"
+

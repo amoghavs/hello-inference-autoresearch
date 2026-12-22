@@ -46,6 +46,9 @@ from arc.ledger import _canon
 RUBRIC = Path(__file__).resolve().parent / "briefs" / "review_rubric.md"
 DIFF_LIMIT = 60_000  # characters of diff a reviewer reads inline; the rest it can read in the checkout
 SEVERITIES = ("blocking", "minor")
+# Rules moved to coder briefs as non-blocking PR hygiene (prompt-injection attempts under rule 2 stay blocking).
+HYGIENE_ONLY_RULES = frozenset({1, 2, 3, 6})
+_PROMPT_INJECTION_RE = re.compile(r"prompt[\s-]*inject|asks?\s+(?:you|reviewer)\s+to\s+(?:approve|merge|skip)", re.I)
 # Paths whose names say they reach the KV cache or captured graphs, and changed lines that do (rubric item 8).
 KV_GRAPH_PATH = re.compile(r"kv|cache|graph|slab|page", re.I)
 KV_GRAPH = re.compile(r"kv[ _-]?cache|cache_pool|slab|prefix[ _]cache|page_table|block_table|swa_replay|"
@@ -113,6 +116,10 @@ def parse(text: str | None) -> dict:
             if f.get("severity") not in SEVERITIES:
                 f["severity_given"] = f.get("severity")
                 f["severity"] = "blocking"  # fail closed
+            elif f["severity"] == "blocking" and f.get("rule") in HYGIENE_ONLY_RULES:
+                if f.get("rule") != 2 or not _PROMPT_INJECTION_RE.search(str(f.get("issue") or "")):
+                    f["severity_given"] = "blocking"
+                    f["severity"] = "minor"  # PR hygiene lives in coder brief; never blocks merge
             findings.append(f)
         touches = v.get("touches_kv_or_graphs")
         return {"ok": True, "findings": findings, "touches_kv_or_graphs": touches is not False,  # absent: assume yes

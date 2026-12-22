@@ -103,6 +103,14 @@ to hardware Speed-of-Light?** (A first-principles engineering bar; it does not m
   start GPU or Modal jobs yourself. A gate costs real money: gate a change you expect to pass.
 - At most $ITERS gates. Commit messages carry the evidence. Finish with `done`.
 
+## Code style and PR hygiene (follow on every change)
+Write your change so it is clean, modular, and easy to review from the start (these are coding standards, not merge-blocking review gates):
+1. **Modularity (Resin's boundaries).** Keep a model family's runner, cache geometry, kernels, and unit tests self-contained under `resin_models_cuda.<family>` (never make engine unit tests read outer-repo deployment configs like `arc_engine.json`). Keep shared runtime code (scheduler, cache pool, distributed engine, graphs) model-agnostic, with no new registries or indirection layers that Resin does not already use.
+2. **Readable, reviewable source.** Write like a pull request a maintainer would accept: clear names, short comments stating what was observed (not guessed). No minified, encoded, or generated-without-generator code; every generated kernel ships with its generator.
+3. **Shared code behind a flag.** Put changes to shared runtime code behind a flag that defaults to current behavior until a gate promotes it.
+4. **Numbers in the right place.** Put benchmark numbers in commit messages, gate notes, or the ledger — not in docstrings.
+5. **Accurate test docstrings.** Make every test docstring accurately describe the exact input sizes, shapes, and contexts the test actually exercises.
+
 ## Hard rules
 - Never push, never delete files, never install anything, never touch other worktrees or the main checkout.
 - The benchmark score is the judge; KL is reported beside it. Report numbers, never "at the limit".
