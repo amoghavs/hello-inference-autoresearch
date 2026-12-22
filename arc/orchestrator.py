@@ -3427,12 +3427,60 @@ class Orchestrator:
                 "evidence": v.get("evidence")} for k, v in self.lever_states().items()]
         (self.dir / "levers.json").write_text(json.dumps(out, indent=1))
 
+    def rank_pure_physics(self, rows: list[dict], *, k: int = 3) -> list[dict]:
+        """Pure-physics `rank()` (zero magic multipliers, dual p50/p90 headroom, orthogonal k=3 portfolio)."""
+        from arc import rank_physics
+
+        wr = self.workload_regime() or {}
+        prefill_share = float(wr.get("prefill_share", 1.0 - wr.get("decode_share", 0.8)))
+        decode_share = float(wr.get("decode_share", 1.0 - prefill_share))
+        base = self.baseline() if hasattr(self, "baseline") else {}
+        pts = [p for p in (base.get("points") or []) if p.get("valid") is not False]
+        p50i = float(pts[0].get("p50_intvty") or 0.0) if pts else 0.0
+        p90i = float(pts[0].get("p90_intvty") or 0.0) if pts else 0.0
+        sig = self.latest_signals() or {}
+        hit = float(sig.get("prefix_hit_rate") if sig.get("prefix_hit_rate") is not None else (
+            (pts[0].get("cache_hit_rate") if pts else None) or 0.0
+        ))
+        sd = sig.get("server_stats_delta") or {}
+        evict = int(sd.get("evictions") or 0)
+        slabs = int(((sd.get("kv_slabs") or {}).get("capacity")) or 0)
+        pref = (base.get("step") or {}).get("prefill") or {}
+        pref_ms = float(pref.get("wall_ms") or 200.0)
+        pref_tok = float(pref.get("tokens") or 3900.0)
+        al_cur = float((pts[0].get("acceptance_length") if pts else None) or 1.0)
+        al_ceil = float(getattr(self, "_al_ceiling", al_cur) or al_cur)
+        ncu_sub = getattr(self, "_ncu_subphases", None) or {}
+        tel = rank_physics.Telemetry(
+            prefill_share=prefill_share,
+            decode_share=decode_share,
+            p50_intvty=p50i,
+            p90_intvty=p90i,
+            cache_hit_rate=hit,
+            evictions=evict,
+            kv_slabs=slabs,
+            prefill_tok_per_ms=pref_tok / max(1e-6, pref_ms),
+            prefill_chunk_ms=pref_ms,
+            al_current=al_cur,
+            al_ceiling=al_ceil,
+            model_family=str((self.kb_scope() or {}).get("family") or "*"),
+            ncu_subphases=ncu_sub,
+            accounting_rows=rows,
+        )
+        states = self.lever_states()
+        levers = [{"lever": name, **st} for name, st in states.items()]
+        attempted = getattr(self, "_attempted_in_regime", set())
+        scored = rank_physics.rank_levers(levers, tel, attempted_in_regime=attempted)
+        return rank_physics.select_orthogonal_portfolio(scored, k=k)
+
     def rank(self, rows: list[dict]) -> list[dict]:
         """Estimate recoverable workload time, then apply scheduling preferences only to priority.
 
         A regime-independent lever addresses the mean *fraction* of its phase's step time above
         floor across decode regimes, not just the largest absolute gap in the slowest regime.
         """
+        if os.environ.get("ARC_PURE_PHYSICS_RANK", "").strip().lower() in ("1", "true", "yes"):
+            return self.rank_pure_physics(rows, k=max(1, int(getattr(self.spec.lanes, "max_concurrent", 3))))
         self.kb_check_chain()
         scope, have = self.kb_scope(), self.capabilities()
         sig = self.latest_signals()
