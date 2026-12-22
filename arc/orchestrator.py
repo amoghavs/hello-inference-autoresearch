@@ -2012,6 +2012,18 @@ class Orchestrator:
                                       "version": sel["version"], "commit": sel["commit"], "nightly": sel["nightly"]}}))
 
     def p_calibration(self) -> tuple[dict, str]:
+        imported = os.environ.get("ARC_IMPORT_CALIBRATION_BAR", "").strip()
+        if imported and Path(imported).is_file():
+            data = json.loads(Path(imported).read_text())
+            pts = data.get("points") if isinstance(data, dict) else data
+            pts = pts if isinstance(pts, list) else []
+            summary = f"imported published calibration bar ({len(pts)} point(s)) from {Path(imported).name}; 0 GPU min"
+            self.rec("decisions", "decision", summary=summary)
+            return {"points": pts, "imported_from": imported, "reused": True}, summary
+        if os.environ.get("ARC_SKIP_CALIBRATION_RERUN", "").strip().lower() in ("1", "true", "yes"):
+            why = "skipped duplicate calibration rerun (ARC_SKIP_CALIBRATION_RERUN=1); using single adopted baseline"
+            self.rec("decisions", "decision", summary=why)
+            return {"points": [], "skipped": True, "no_bar": why}, why
         eng = [r for r in self.read("reference") if r.get("kind") == "reference_engine"]
         if eng and eng[-1].get("engine") == "transformers":
             why = ("the reference is Hugging Face Transformers (no vLLM build serves this model), which is not a "
@@ -2279,6 +2291,9 @@ class Orchestrator:
         else:
             self.apply_capabilities(integ)
         self.reference_at_own_settings()  # before the engine's own job: it is judged against the reference
+        if not v0 and self.spec.stage != "v2" and os.environ.get("ARC_STAGE_A_LEAN", "").strip().lower() in ("1", "true", "yes"):
+            # Zero-waste Stage A: tune config_search BEFORE the single full adopted baseline run.
+            self.config_search("initial", "budget_frac")
         commit = agents.head(integ)
         # only v0 passes engine_config, so an engine_job without it (the kernel loop's) keeps working
         res = self.engine_job(integ, tag="engine", diagnostic=not v0, **({"engine_config": v0_engine(self.spec.v0_on), "benchmark": "v0"} if v0 else {}))
