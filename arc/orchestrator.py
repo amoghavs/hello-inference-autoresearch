@@ -3199,10 +3199,11 @@ class Orchestrator:
         budget = float(s[share]) * max(0.0, min(self.spec.budget_usd - self.spent(), left_h * self.price_h))
         conc, n = list(self.spec.workload.conc), [0]
 
-        def cost(_prev, cfg, dur):  # every point is its own engine job: each pays an engine start (prev None)
-            return config_search.point_seconds(knobs, None, cfg, dur, len(conc), s["restart_s"]) / 3600 * self.price_h
-
         session_fn = None if self.dry else config_search.job_hook("tune_session")
+
+        def cost(prev, cfg, dur):  # in-place tune_session skips restart when prev == cfg (uses /arc/clear_cache)
+            return config_search.point_seconds(knobs, prev if session_fn else None, cfg, dur, len(conc),
+                                               s["restart_s"]) / 3600 * self.price_h
         session_tag = f"tune-{key}-session"
         max_s = max(1, math.ceil(3600 * budget / self.price_h)) if self.price_h else 0
         session_params = {
@@ -3239,7 +3240,7 @@ class Orchestrator:
         with contextlib.ExitStack() as stack:
             active_session = None
 
-            def measure(cfg, dur, rep):
+            def measure(cfg, dur, rep, *, discard_initial_s=0):
                 nonlocal active_session, reported_minutes
                 conf, env = config_search.overrides(knobs, cfg)
                 n[0] += 1
@@ -3258,8 +3259,11 @@ class Orchestrator:
                     if expired.is_set():
                         raise Halt("stopped", "config search exceeded its GPU lease")
                     sess = active_session
-                    res = (sess.measure(conf, env, conc, int(dur), rep) if hasattr(sess, "measure")
-                           else sess(conf, env, conc, int(dur), rep))
+                    fn = sess.measure if hasattr(sess, "measure") else sess
+                    try:
+                        res = fn(conf, env, conc, int(dur), rep, discard_initial_s=int(discard_initial_s))
+                    except TypeError:
+                        res = fn(conf, env, conc, int(dur), rep)
                     reported_minutes += float(res.get("minutes") or 0)
                     if expired.is_set():
                         raise Halt("stopped", "config search exceeded its GPU lease")
@@ -3268,7 +3272,8 @@ class Orchestrator:
                                              "diagnostic": False, "profile": False, "skip_accuracy": True,
                                              "engine_config": conf, "engine_env": env, "job_suffix": f"tune-{key}",
                                              "layout": steering.deployed_plan(self.rid),  # the run's own, as engine_job's
-                                             "search": {"rep": rep, "restart_s": s["restart_s"]}}, f"tune-{key}-{n[0]}")
+                                             "search": {"rep": rep, "restart_s": s["restart_s"],
+                                                        "discard_initial_s": int(discard_initial_s)}}, f"tune-{key}-{n[0]}")
                 if res.get("error"):
                     return {"error": str(res["error"])[:300]}
                 rel = failures.reliability(res)
@@ -3276,7 +3281,7 @@ class Orchestrator:
                 if not rel["pass"] or bad:  # a setting that crashes the engine or fails its requests is no gain
                     why = rel["reason"] if not rel["pass"] else f"c{bad[0].get('conc')}: {bad[0].get('invalid_reason') or 'not a valid measurement'}"
                     return {"error": why[:300]}
-                score, ttft = config_search.score_points(res.get("points") or [])
+                score, ttft = config_search.score_points(res.get("points") or [], metric=s.get("score_metric", "tput_p50"))
                 mins = res.get("sim_minutes") if self.dry else res.get("minutes")
                 return {"score": score, "ttft": ttft, "cost_usd": float(mins) / 60 * self.price_h if mins else None}
 

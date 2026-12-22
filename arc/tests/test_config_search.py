@@ -97,7 +97,8 @@ def test_gains_inside_the_noise_are_not_adopted():
     assert out["winner"] is None
     assert out["noise_pct"] >= 1.0
     inc = [p for p in out["points"] if not p["changed"] and p["rung"] == 0]
-    assert len(inc) == cs.DEFAULTS["repeats"]  # the incumbent repeated: that is the noise estimate
+    assert len(inc) == cs.DEFAULTS["noise_repeats"]  # 5 x 180 s baseline noise estimator
+    assert all(p["duration_s"] == cs.DEFAULTS["noise_duration_s"] for p in inc)
 
 
 def test_a_ttft_regression_disqualifies_a_faster_setting():
@@ -174,7 +175,8 @@ def test_settings_that_each_add_their_own_gain_are_both_adopted():
 
 
 def test_a_combination_that_cannot_be_checked_is_not_adopted():
-    s = {**cs.DEFAULTS, "off": ["enable_overlap"], "values": {"max_batch": [64, 128], "gmu": [0.90, 0.94]}}
+    s = {**cs.DEFAULTS, "gmu_first": False, "noise_duration_s": 120,
+         "off": ["enable_overlap"], "values": {"max_batch": [64, 128], "gmu": [0.90, 0.94]}}
     knobs, _ = cs.space(cs.KNOBS, lambda lane: False, False, s)
 
     def measure(cfg, dur, rep):
@@ -185,3 +187,55 @@ def test_a_combination_that_cannot_be_checked_is_not_adopted():
                 "ttft": 1.0, "cost_usd": 1}
     out = cs.Search(knobs, cs.incumbent(knobs, {}), measure, lambda p, c, d: 1.0, 1e6, s).run()
     assert out["winner"] is None and "could not all be checked" in out["stop"]
+
+
+def test_score_points_uses_output_tput_and_p50_intvty_with_p90_fallback():
+    pts = [{"conc": 16, "output_tput_per_gpu": 250.0, "p50_intvty": 64.0, "p90_intvty": 10.0, "p90_ttft": 1.5}]
+    sc, ttft = cs.score_points(pts, metric="tput_p50")
+    assert round(sc, 4) == round((250.0 * 64.0) ** 0.5, 4) and ttft == 1.5
+    sc_fb, _ = cs.score_points([{"conc": 16, "p90_intvty": 22.0, "p90_ttft": 2.0}], metric="tput_p50")
+    assert round(sc_fb, 4) == 22.0
+
+
+def test_paired_per_round_deltas_ignore_noisy_rung0_ratchet():
+    """Reproduces the v3 R0 scenario: one noisy Rung-0 baseline sample (31 vs 45) must NOT reject a winner that
+    beats baseline consistently on every interleaved confirmation pair (+14.9%, +15.5%)."""
+    s = {**cs.DEFAULTS, "gmu_first": False, "repeats": 2, "noise_repeats": 2, "noise_duration_s": 60, "rung0_s": 60,
+         "off": ["max_batch", "gmu", "enable_overlap", "chunk", "prefix_cache"],
+         "values": {"draft_tokens": [0, 2]}}
+    knobs, _ = cs.space(cs.KNOBS, lambda lane: True, True, s)
+    inc = cs.incumbent(knobs, {})
+    seq = iter([
+        {"score": 45.25, "ttft": 1.66, "cost_usd": 1},  # rung0 base 1
+        {"score": 31.08, "ttft": 3.52, "cost_usd": 1},  # rung0 base 2 (37% spread!)
+        {"score": 59.38, "ttft": 1.96, "cost_usd": 1},  # rung0 draft=2 (+55%)
+        {"score": 43.71, "ttft": 2.05, "cost_usd": 1},  # confirm pair 1 base
+        {"score": 50.24, "ttft": 2.10, "cost_usd": 1},  # confirm pair 1 draft=2 (+14.9%)
+        {"score": 49.07, "ttft": 2.20, "cost_usd": 1},  # confirm pair 2 base
+        {"score": 56.70, "ttft": 1.80, "cost_usd": 1},  # confirm pair 2 draft=2 (+15.5%)
+    ])
+    out = cs.Search(knobs, inc, lambda cfg, dur, rep: next(seq), lambda p, c, d: 1.0, 1e6, s).run()
+    assert out["winner"] is not None
+    assert cs.changed(out["winner"]["cfg"], out["incumbent"]) == {"draft_tokens": 2}
+    assert out["winner"]["gain_pct"] > 14.0
+
+
+def test_gmu_tuned_first_and_discard_initial_s_propagated():
+    s = {**cs.DEFAULTS, "off": ["enable_overlap"], "values": {"gmu": [0.85, 0.90], "max_batch": [16, 32]}}
+    knobs, _ = cs.space(cs.KNOBS, lambda lane: False, False, s)
+    inc = {"gmu": 0.85, "max_batch": 16}
+    seen_discards = []
+    seen_order = []
+
+    def measure(cfg, dur, rep, *, discard_initial_s=0):
+        seen_discards.append((dur, discard_initial_s))
+        seen_order.append((cfg["gmu"], cfg["max_batch"]))
+        sc = 100.0 * (1.20 if cfg["gmu"] == 0.90 else 1.0) * (1.15 if cfg["max_batch"] == 32 else 1.0)
+        return {"score": sc, "ttft": 1.0, "cost_usd": 1}
+
+    out = cs.Search(knobs, inc, measure, lambda p, c, d: 1.0, 1e6, s).run()
+    assert seen_order[0] == (0.85, 16) and seen_order[1] == (0.90, 16)  # gmu tuned FIRST before max_batch
+    assert all(disc == 60.0 for _, disc in seen_discards)
+    assert out["winner"] is not None
+    assert cs.changed(out["winner"]["cfg"], out["incumbent"]) == {"gmu": 0.90, "max_batch": 32}
+
