@@ -5924,7 +5924,12 @@ class Orchestrator:
             delta = (v.get("perf") or {}).get("delta_pct") or 0
             accept = not v.get("blocked") and (v["verdict"] == "confirmed" or (v["verdict"] == "neutral" and delta > 0))
             if accept and self.spec.integration_confirm_repeats > 1:
-                accept = delta > 0 and self._confirm_integration(integ, base_head, tag, res, v)
+                from arc import lean_gates
+                cond = os.environ.get("ARC_CONDITIONAL_CONFIRM", "1").strip().lower() in ("1", "true", "yes")
+                if not cond or lean_gates.needs_paired_confirmation(delta):
+                    accept = delta > 0 and self._confirm_integration(integ, base_head, tag, res, v)
+                else:
+                    self.log(f"skipping paired A/B repeats for decisive integration gain {delta:+.1f}% (>= +15%)")
             if not accept and v["verdict"] in ("neutral", "confirmed"):
                 reason = v.get("confirmation_error") or f"no positive integration gain ({delta:+.2f}%)"
                 v.update(verdict="rejected", reason=reason)
