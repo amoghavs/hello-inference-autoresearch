@@ -592,6 +592,8 @@ def start(rid: str, agent: str, lane: str, brief: str, cwd: Path, *, mock: bool,
             "ARC_AGENT": agent,
             **AGENT_ENV,
         })
+        if extra and extra.get("budget_min"):
+            agy_env["ARC_NEON_TIMEOUT_SECS"] = str(int(extra["budget_min"]) * 60)
         gkey = gemini_api_key()
         if gkey:
             agy_env["GEMINI_API_KEY"] = gkey

@@ -2293,7 +2293,7 @@ class Orchestrator:
         self.reference_at_own_settings()  # before the engine's own job: it is judged against the reference
         if not v0 and self.spec.stage != "v2" and os.environ.get("ARC_STAGE_A_LEAN", "").strip().lower() in ("1", "true", "yes"):
             # Zero-waste Stage A: tune config_search BEFORE the single full adopted baseline run.
-            self.config_search("initial", "budget_frac")
+            self.tune("initial", "budget_frac", pre_baseline=True)
         commit = agents.head(integ)
         # only v0 passes engine_config, so an engine_job without it (the kernel loop's) keeps working
         res = self.engine_job(integ, tag="engine", diagnostic=not v0, **({"engine_config": v0_engine(self.spec.v0_on), "benchmark": "v0"} if v0 else {}))
@@ -3097,6 +3097,34 @@ class Orchestrator:
             self.rec("accounting", "signals", round=round_no, tag=tag, signals=res["signals"],
                      notes=res.get("advisor_notes") or [])
             self.advisor_levers(res.get("advisor_notes") or [], tag)
+        if os.environ.get("ARC_PURE_PHYSICS_RANK", "").strip().lower() in ("1", "true", "yes"):
+            from arc import ncu_probe, rank_physics
+            ncu_env, ncu_why = ncu_probe.probe_ncu()
+            self.log(f"physics probe: {'Option-3 ncu ready (' + ncu_env.version + ')' if ncu_env else 'Option-2 fallback (' + ncu_why + ')'}")
+            # Infer empirical AL ceiling from any draft_tokens>0 measurements or baseline acceptance_length
+            pts_now = [p for p in (res.get("points") or []) if p.get("valid") is not False]
+            cur_al = float((pts_now[0].get("acceptance_length") if pts_now else None) or 1.0)
+            prev_al = float(getattr(self, "_al_ceiling", 1.0) or 1.0)
+            if cur_al > prev_al:
+                self._al_ceiling = cur_al
+            elif prev_al <= 1.0 and self.spec.lane_enabled("specdec"):
+                # Default empirical ceiling from checkpoint drafter until config_search or probe measures higher
+                self._al_ceiling = max(cur_al, 2.0)
+            sd_now = ((res.get("signals") or {}).get("server_stats_delta")) or {}
+            slabs_now = int(((sd_now.get("kv_slabs") or {}).get("capacity")) or 0)
+            cur_tel = rank_physics.Telemetry(
+                prefill_share=float((wr or {}).get("prefill_share", 0.5)),
+                decode_share=float((wr or {}).get("decode_share", 0.5)),
+                p50_intvty=float((pts_now[0].get("p50_intvty") if pts_now else None) or 0.0),
+                p90_intvty=float((pts_now[0].get("p90_intvty") if pts_now else None) or 0.0),
+                cache_hit_rate=float(((res.get("signals") or {}).get("prefix_hit_rate")) or 0.0),
+                kv_slabs=slabs_now,
+            )
+            prev_tel = getattr(self, "_last_physics_telemetry", None)
+            if prev_tel is not None and rank_physics.regime_shifted(prev_tel, cur_tel):
+                self._attempted_in_regime = set()
+                self.log("regime shift detected: cleared attempted_in_regime for pure-physics re-ranking")
+            self._last_physics_telemetry = cur_tel
         return {"rows": rows, "summary": summ, "open": len(accounting.open_gaps(rows))}
 
     def _cfg(self) -> dict:
@@ -3191,7 +3219,7 @@ class Orchestrator:
         return added
 
     # ---- config search (arc/config_search.py, docs/config_search.md) -----------------------------------------
-    def tune(self, key: str, share: str = "budget_frac") -> dict | None:
+    def tune(self, key: str, share: str = "budget_frac", *, pre_baseline: bool = False) -> dict | None:
         """Search the settings the engine already exposes, around the ones it runs now, on short points of the run's
         workload, within `share` of what is left of the budget and the timeline; adopt the confirmed best as the
         baseline every lever must beat (adopt_config). Once per key: its `config_search` record says what was
@@ -3308,7 +3336,7 @@ class Orchestrator:
         adopted = None
         for tag, pick in ((f"tuned-{key}", out["winner"]), (f"tuned-{key}-speed-only", out["speed_only"])):
             if pick and adopted is None:
-                adopted = self.adopt_config(key, knobs, inc, pick, tag)
+                adopted = self.adopt_config(key, knobs, inc, pick, tag, pre_baseline=pre_baseline)
         won = config_search.changed((adopted or {}).get("cfg") or inc, inc)
         # what adopt_config refused (a winner can be confirmed by the search and still fail the gate)
         gate = "; ".join(f"the gate refused {r['settings']}: {r['reason']}"[:200] for r in self.read("tune")
@@ -3329,7 +3357,7 @@ class Orchestrator:
         self.kb_from_tune(key, out, adopted, refused, gate, sha)
         return self.read("tune")[-1]
 
-    def adopt_config(self, key: str, knobs: list, inc: dict, pick: dict, tag: str) -> dict | None:
+    def adopt_config(self, key: str, knobs: list, inc: dict, pick: dict, tag: str, *, pre_baseline: bool = False) -> dict | None:
         """Commit the picked settings to the integration branch's arc_engine.json (lanes branch from it), measure them
         with the normal engine job and judge that against the current baseline: fidelity and accuracy (the gate a
         numerics setting needs; for the others a check of their declaration), the SLO, reliability and speed. Kept only
@@ -3355,6 +3383,11 @@ class Orchestrator:
         subprocess.run(["git", "add", "--sparse", "arc_engine.json"], cwd=str(integ), check=True, capture_output=True)
         subprocess.run(git + ["commit", "-q", "-m", f"config search ({key}): {json.dumps(diff, sort_keys=True)}"],
                        cwd=str(integ), check=True, capture_output=True)
+        if pre_baseline:
+            commit = agents.head(integ)
+            self.log(f"Stage A lean: committed tuned config {diff} ({commit[:8]}); single baseline engine_job will verify it")
+            return {"cfg": pick["cfg"], "settings": diff, "gain_pct": pick["gain_pct"],
+                    "delta_pct": pick["gain_pct"], "commit": commit, "tag": "engine"}
         commit = agents.head(integ)
         num = config_search.numerics_changed(knobs, pick["cfg"], inc)
         try:
@@ -3639,10 +3672,14 @@ class Orchestrator:
              "round": getattr(self, "round_no", 0), "brief_note": "\n\n".join(note_parts) or None}, agents.LANE_TOOLS)
         # Read the base before the process can make its first commit.
         base_commit = lever.get("review_base") or agents.head(wt)
+        from arc import rank_physics
+        lane_budget = int(lever.get("budget_min") or rank_physics.lane_budget_minutes(
+            lane, bundled_prereq=bool(lever.get("bundled_prereq"))
+        ))
         try:
             rec = agents.start(self.rid, name, lane, brief, wt, mock=self.mock_agents,
                                budget_usd=lever.get("budget_usd") or self.meter.cap_for(name),
-                               extra={**(extra or {}), **lever},
+                               extra={**(extra or {}), **lever, "budget_min": lane_budget},
                                model=self.spec.lanes.agent_model,
                                model_socket=None if agents.active_backend() == "agy" else self.proxy_socket(name))
         except agents.SandboxUnavailable as e:  # fail closed: no lane runs unsandboxed
@@ -4569,8 +4606,25 @@ class Orchestrator:
             try:
                 switch = engine_settings(wt)
                 res = None
+                if (
+                    not self.dry
+                    and req.get("lane") != "port"
+                    and base_commit
+                    and os.environ.get("ARC_TIER0_NEGCTL", "1").strip().lower() in ("1", "true", "yes")
+                ):
+                    from arc import lean_gates
+                    diff_out = subprocess.run(
+                        ["git", "-C", str(wt), "diff", "--name-only", f"{base_commit}..{req['commit']}"],
+                        capture_output=True, text=True, check=False,
+                    )
+                    if diff_out.returncode == 0:
+                        changed = [ln.strip() for ln in diff_out.stdout.splitlines() if ln.strip()]
+                        req_nc, ok_nc, why_nc = lean_gates.preflight_negctl_patch(changed)
+                        if req_nc and not ok_nc:
+                            self.log(f"Tier-0 negctl preflight blocked {req['request']}: {why_nc}")
+                            res = {"error": why_nc}
                 saved_p = self.dir / "jobs" / req["request"] / "result.json"
-                if not self.dry and saved_p.is_file():
+                if res is None and not self.dry and saved_p.is_file():
                     try:
                         cand_res = json.loads(saved_p.read_text())
                         eng_commit = ((cand_res.get("code") or {}).get("engine") or {}).get("commit")
@@ -5048,6 +5102,31 @@ class Orchestrator:
         elif sl["now_met"] and delta > -1.0:
             why_p = f"now meets the SLO at {', '.join(f'c{c}' for c in sl['now_met'])} ({metric} {delta:+.1f}%)"
         rel = failures.reliability(res)  # an engine failure during a measured point: a restart saved data, not this
+        if os.environ.get("ARC_PARETO_JUDGE", "").strip().lower() in ("1", "true", "yes"):
+            from arc import lean_gates
+            tune_done = [r for r in self.read("tune") if r.get("kind") == "config_search" and r.get("noise_pct")]
+            noise_pct = float(tune_done[-1]["noise_pct"]) if tune_done else 3.0
+            pj = lean_gates.pareto_judge(
+                res.get("points") or [], base.get("points") or [],
+                baseline_noise_pct=noise_pct, kl_k3=kl,
+            )
+            blocked = [*invalid, *broken, *pj.get("blocked", []), *(x for x, ok in (
+                (why_l, lossy_ok), (why_a, acc_ok), (why_s, not why_s), (rel["reason"], rel["pass"])
+            ) if not ok)]
+            if blocked:
+                verdict, reason = "rejected", "; ".join(blocked)
+            elif pj["verdict"] == "rejected":
+                verdict, reason = "rejected", pj["reason"]
+            elif pj["verdict"] == "confirmed":
+                verdict, reason = "confirmed", f"{pj['reason']}; {why_a}" + (f"; {why_l}" if why_l else "")
+            else:
+                verdict, reason = "neutral", pj["reason"]
+            return {"verdict": verdict, "reason": reason, "rule": "arc_lean_pareto_v1", "band_info": band_info,
+                    "fidelity": {**fid, "pass": fid_ok, "why": why_f, "rejects": False}, "alerts": [], "broken": broken,
+                    "blocked": blocked,
+                    "accuracy": {**(res.get("accuracy") or {}), "pass": acc_ok, "why": why_a, "checks": acc_checks},
+                    "perf": {**perf, "delta_pct": pj.get("delta_pct", delta), "pareto": pj}, "slo": sl, "reliability": rel,
+                    "points": res.get("points"), "step_c1_ms": (res.get("step") or {}).get("c1_itl_p50_ms")}
         slow = (f"{metric} {delta:+.1f}%" + ("; p90 TTFT regressed >10%" if ttft_bad else "")
                 if delta <= -3.0 or ttft_bad else None)
         # each rule rejects on its own, and the reason lists every check that failed; `blocked` is all but the speed

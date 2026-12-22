@@ -103,7 +103,7 @@ def infer_area(lever: Mapping[str, Any]) -> str:
     lane = str(lever.get("lane") or "").lower()
     if lane == "specdec" or re.search(r"\b(mtp|specdec|speculative|dspark|draft_tokens)\b", text):
         return "SPECDEC"
-    if re.search(r"(host[-_ ]?dram|host[-_ ]?tier|ple.*offload|uva|window[-_ ]?publish|kv[-_ ]?slab|gmu|evict)", text):
+    if re.search(r"(host[-_ ]?dram|host[-_ ]?tier|host[-_ ]?kv|ple.*offload|uva|window[-_ ]?publish|kv[-_ ]?slab|gmu|evict)", text):
         return "MEM-KV"
     if re.search(r"(state[-_ ]?block|state[-_ ]?ckpt|checkpoint|fla[-_ ]?state|swa[-_ ]?replay)", text):
         return "STATE-CKPT"
