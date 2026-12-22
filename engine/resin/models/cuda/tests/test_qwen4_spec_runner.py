@@ -406,8 +406,9 @@ def runner_module(monkeypatch):
             "g", CudaGraphMode=_unused, CudaGraphStep=SimpleNamespace, GraphShape=tuple,
             resolve_decode_graph_shapes=_unused,
         ),
+        "resin.backend.cuda.metrics": _module("m", observe_execution=lambda fn: fn),
         "resin.backend.cuda.runner": _module(
-            "r", CudaRunner=object, capture_sampling_inputs=_unused,
+            "r", CudaRunner=object, capture_sampling_inputs=_unused, forward_paged=_unused,
             graph_sample=lambda sampler, logits, sampling, step: logits.argmax(-1),
             pad_sampling_inputs=lambda sampler, plan, vocab, padding: {},
         ),
@@ -416,6 +417,7 @@ def runner_module(monkeypatch):
             prompt_scores=_unused, score_completion=lambda logits, acceptance, plan: None,
         ),
         "resin.backend.cuda.slab": _module("s", graph_scratch_parent_count=_unused),
+        "resin.backend.cuda.state": _module("s", execute_state=lambda fn: fn),
         "resin.backend.speculative": _module("s", SpeculativeStats=_unused),
         "resin_models_cuda": _package("resin_models_cuda"),
         "resin_models_cuda.qwen3_5": _package("resin_models_cuda.qwen3_5"),
@@ -431,12 +433,16 @@ def runner_module(monkeypatch):
             graph_buffers=lambda queries, blocks, geometry, workspace: None,
         ),
         "resin_models_cuda.qwen4.cache": _module(
-            "c", PAGE_TOKENS=128, TARGET_GROUP=0, Qwen4CacheArena=_unused,
+            "c", PAGE_TOKENS=128, STATE_GROUP=1, TARGET_GROUP=0, Qwen4CacheArena=_unused,
             Qwen4CacheGeometry=_unused, Qwen4DeviceCache=object, packed_cache=PackedView,
             select_rows=_unused,
         ),
         "resin_models_cuda.qwen4.checkpoint": _module(
-            "c", DEFAULT_MODEL="unused", load_model=_unused, resolve_model_path=_unused
+            "c",
+            DEFAULT_MODEL="unused",
+            load_model=_unused,
+            ple_cpu_offload=lambda: False,
+            resolve_model_path=_unused,
         ),
         "resin_models_cuda.qwen4.pdl": _module("p", decode_pdl=_unused),
         "resin_models_cuda.qwen4.qsa_decode": _module(
@@ -480,12 +486,20 @@ class Session:
         )
         runner.speculative_draft_tokens = k
         runner.speculative_max_batch = max_batch if k else None
+        runner.max_batch_size = ROWS_MAX
         runner._drafting = set()
         runner._seed_width = H + MULTI
         runner._pending = torch.zeros(1, max_batch, k, dtype=torch.float64) if k else None
         runner._verify_offsets = torch.arange(k + 1)
         runner._drafts, runner._draft_hidden = {}, {}
         runner.qsa = SimpleNamespace(block=4)
+        runner._qsa_split = False
+        runner._qsa_split_rows = None
+        runner._qsa_pdl = False
+        runner._materialized_state_slots = None
+        runner._prefill_timing_left = 0
+        runner._short_prefill_timing_left = 0
+        runner._chunk_prefill_timing_left = 0
         runner.vocab_size = V
         runner._speculation = None
         runner.runner_config = SimpleNamespace(max_accepted_per_step=k + 1)

@@ -1269,9 +1269,10 @@ class Qwen4CudaRunner(Qwen3_5CudaRunner):
         cache.ple_conv_states[slots] = state_after(
             ple_window, accepted, geometry.ple_state_length
         )[:, None]
-        cache.target_hidden_states[slots] = multi.gather(
-            1, accepted[:, None, None].expand(-1, 1, multi.shape[-1])
-        ).squeeze(1)
+        if getattr(geometry, "include_mtp", self.speculative_draft_tokens > 0):
+            cache.target_hidden_states[slots] = multi.gather(
+                1, accepted[:, None, None].expand(-1, 1, multi.shape[-1])
+            ).squeeze(1)
 
     def _draft_step(self, cache, anchors, positions, seed, sample, attention) -> _DraftStep:
         """Draft k tokens, verify them with the target, commit, reseed.

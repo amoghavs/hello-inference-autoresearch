@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import Any
 
 import torch
@@ -62,6 +63,7 @@ def _plan_wrapper(
     head_dim: int,
     page_tokens: int,
     common: dict[str, Any],
+    query_lengths: tuple[int, ...] | None = None,
 ) -> None:
     args = (
         kv_indptr,
@@ -75,10 +77,13 @@ def _plan_wrapper(
     if tokens == 1:
         wrapper.plan(*args, **common)
     else:
-        qo_indptr = (
-            torch.arange(len(kv_indptr), dtype=torch.int32, device=kv_indptr.device)
-            * tokens
-        )
+        if query_lengths is None:
+            qo_indptr = (
+                torch.arange(len(kv_indptr), dtype=torch.int32, device=kv_indptr.device)
+                * tokens
+            )
+        else:
+            qo_indptr = torch.tensor((0, *accumulate(query_lengths)), dtype=torch.int32, device=kv_indptr.device)
         wrapper.plan(qo_indptr, *args, causal=True, **common)
 
 
@@ -144,7 +149,14 @@ class PagedAttentionRuntime:
         sequence_lengths: Tensor,
         tokens: int,
         softmax_scale: float,
+        query_lengths: tuple[int, ...] | None = None,
     ) -> PreparedPagedAttention:
+        if query_lengths is not None and (
+            len(query_lengths) != len(sequence_lengths)
+            or any(length <= 0 for length in query_lengths)
+            or sum(query_lengths) != tokens
+        ):
+            raise ValueError("Packed query lengths must cover the query tokens and rows")
         group = cache.groups[group_index]
         page_tokens = cache.page_tokens
         retained_starts = group.first_blocks * page_tokens
@@ -217,6 +229,7 @@ class PagedAttentionRuntime:
             head_dim=self.head_dim,
             page_tokens=page_tokens,
             common=common,
+            query_lengths=query_lengths,
         )
         return PreparedPagedAttention(
             wrapper,

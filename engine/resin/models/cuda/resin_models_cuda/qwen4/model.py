@@ -35,6 +35,7 @@ from resin_models_cuda.qwen4.moe_decode import (
 )
 from resin_models_cuda.qwen4.packing import PackedRows
 from resin_models_cuda.qwen4.pdl import decode_pdl
+from resin_models_cuda.qwen4.ple_uva import ple_uva_lookup
 
 _LOG = logging.getLogger(__name__)
 
@@ -240,6 +241,8 @@ class Qwen4NGramEmbedding(nn.Module):
         if self.config.ngram_size != 3:
             raise ValueError("Qwen4 PLE supports ngram_size 3")
         rows = self.row_ids(current, previous, second)  # [B, T, heads]
+        if self.table.device.type == "cpu" and rows.is_cuda:
+            return ple_uva_lookup(self.table, self.row_scales, rows, self.rows_per_scale)
         values = self.table[rows].float()
         if self.rows_per_scale:
             values = values * self.row_scales[rows // self.rows_per_scale].unsqueeze(-1)

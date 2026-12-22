@@ -10,6 +10,7 @@ text model's scope must land somewhere; ``mtp.*`` is in scope only with
 
 from __future__ import annotations
 
+import logging
 import re
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,9 @@ from resin.backend.safetensors import SafetensorReader, indexed_tensor_files
 from resin.backend.torch import use_default_dtype
 from resin_models_cuda.qwen4.config import Qwen4Config
 from resin_models_cuda.qwen4.model import Qwen4ForCausalLM, layer_multipliers, ngram_head_sizes
+from resin_models_cuda.qwen4.ple_uva import PLE_CPU_OFFLOAD_ENV, ple_cpu_offload
+
+_LOG = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "Qwen/Qwen4-35B-A3B-FP8"
 DEFAULT_REVISION = "4d35041fcd017a5608bd83bb65388757919d029c"
@@ -97,7 +101,11 @@ def _scale_grouping(scale: torch.Tensor, rows: int, shard_rows: list[int]) -> tu
 
 
 def load_model(
-    model_path: str | Path, *, device: str | torch.device, include_mtp: bool = False
+    model_path: str | Path,
+    *,
+    device: str | torch.device,
+    include_mtp: bool = False,
+    ple_offload: bool | None = None,
 ) -> tuple[Qwen4ForCausalLM, Qwen4Config, dict[str, Any]]:
     root = Path(model_path).expanduser().resolve()
     raw = read_config(root)
@@ -108,6 +116,7 @@ def load_model(
     target = torch.device(device)
     if target.type != "cuda":
         raise ValueError("the Qwen4 CUDA runner loads weights on CUDA only")
+    offload_ple = ple_cpu_offload() if ple_offload is None else bool(ple_offload)
     with use_default_dtype(torch.bfloat16), torch.device("meta"):
         model = Qwen4ForCausalLM(config, include_mtp=include_mtp)
     dense = set(model.state_dict())
@@ -120,7 +129,9 @@ def load_model(
         embedding.multipliers = torch.tensor(multipliers, dtype=torch.long, device=target)
         embedding.head_sizes = torch.tensor(sizes, dtype=torch.long, device=target)
         embedding.head_offsets = torch.tensor(offsets, dtype=torch.long, device=target)
-        embedding.row_scales = torch.empty(0, dtype=torch.float32, device=target)
+        embedding.row_scales = torch.empty(
+            0, dtype=torch.float32, device="cpu" if offload_ple else target
+        )
 
     tensor_files = indexed_tensor_files(root, require_index=True)
     scope = {
@@ -179,7 +190,7 @@ def load_model(
                 entry = ngram.setdefault(int(match[1]), {"shards": {}})
                 tensor = reader.read(path, key)
                 if match[3] is not None:
-                    entry["shards"][int(match[3])] = tensor.to(target)
+                    entry["shards"][int(match[3])] = tensor if offload_ple else tensor.to(target)
                 else:
                     entry[match[2].rsplit(".", 1)[-1]] = tensor
                 continue
@@ -209,26 +220,60 @@ def load_model(
         shards = entry["shards"]
         if sorted(shards) != list(range(len(shards))) or not shards:
             raise ValueError(f"layer {layer_id} n-gram shards are not contiguous")
-        parts = [shards[index] for index in range(len(shards))]
-        table = torch.cat(parts) if len(parts) > 1 else parts[0]
-        rows = table.shape[0]
+        num_shards = len(shards)
+        shard_rows = [shards[index].shape[0] for index in range(num_shards)]
+        rows = sum(shard_rows)
+        first_shard = shards[0]
         if rows not in {embedding.total_rows, embedding.padded_rows}:
             raise ValueError(f"layer {layer_id} n-gram table has {rows} rows")
-        if table.shape[1] != embedding.head_dim:
-            raise ValueError(f"layer {layer_id} n-gram row width {table.shape[1]}")
-        if table.dtype == torch.float8_e4m3fn:
+        if first_shard.ndim != 2 or first_shard.shape[1] != embedding.head_dim:
+            raise ValueError(f"layer {layer_id} n-gram row width {first_shard.shape[1]}")
+        dtype = first_shard.dtype
+        if dtype not in {torch.float8_e4m3fn, torch.bfloat16}:
+            raise ValueError(f"unsupported n-gram table dtype {dtype}")
+        if offload_ple:
+            # Allocate one contiguous pinned host buffer directly and release shards as we copy.
+            table = torch.empty((rows, embedding.head_dim), dtype=dtype, pin_memory=True)
+            cursor = 0
+            for index in range(num_shards):
+                part = shards.pop(index)
+                if part.dtype != dtype or part.ndim != 2 or part.shape[1] != embedding.head_dim:
+                    raise ValueError(
+                        f"layer {layer_id} n-gram shard {index} shape/dtype mismatch: "
+                        f"{tuple(part.shape)} {part.dtype}"
+                    )
+                end = cursor + part.shape[0]
+                table[cursor:end].copy_(part)
+                cursor = end
+                del part
+        else:
+            parts = [shards[index] for index in range(num_shards)]
+            table = torch.cat(parts) if len(parts) > 1 else parts[0]
+            del parts
+        if dtype == torch.float8_e4m3fn:
             if "weight_scale" not in entry:
                 raise ValueError(f"layer {layer_id} FP8 n-gram table has no weight_scale")
-            scales, per = _scale_grouping(entry["weight_scale"], rows, [part.shape[0] for part in parts])
-            embedding.row_scales = scales.to(target)
+            scales, per = _scale_grouping(entry["weight_scale"], rows, shard_rows)
+            embedding.row_scales = (
+                scales.contiguous().pin_memory() if offload_ple else scales.to(target)
+            )
             embedding.rows_per_scale = per
-        elif table.dtype == torch.bfloat16:
+        else:
             if "weight_scale" in entry:
                 raise ValueError(f"layer {layer_id} BF16 n-gram table has a weight_scale")
-        else:
-            raise ValueError(f"unsupported n-gram table dtype {table.dtype}")
         embedding.table = table
-        del parts, shards
+        if offload_ple:
+            _LOG.info(
+                "qwen4 PLE layer %d n-gram table pinned in CPU RAM for UVA lookup "
+                "(shape=%s, dtype=%s, %.2f GiB, scales=%s pinned=%s)",
+                layer_id,
+                tuple(table.shape),
+                table.dtype,
+                table.numel() * table.element_size() / 2**30,
+                tuple(embedding.row_scales.shape),
+                embedding.row_scales.is_pinned() if embedding.row_scales.numel() else False,
+            )
+        del shards
 
     language.materialize_buffers(target)
     if model.mtp is not None:
@@ -246,4 +291,11 @@ def load_model(
     return model, config, raw
 
 
-__all__ = ["DEFAULT_MODEL", "DEFAULT_REVISION", "load_model", "resolve_model_path"]
+__all__ = [
+    "DEFAULT_MODEL",
+    "DEFAULT_REVISION",
+    "PLE_CPU_OFFLOAD_ENV",
+    "load_model",
+    "ple_cpu_offload",
+    "resolve_model_path",
+]
