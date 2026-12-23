@@ -101,7 +101,13 @@ to hardware Speed-of-Light?** (A first-principles engineering bar; it does not m
       $LT negctl --run $RID --agent $AGENT --test <pytest path or node> --plant <patch file>
   and `wait` for its verdict. It runs on your committed HEAD (CPU): register it again after any new commit. The orchestrator holds the GPU lease and the run's budget; you never
   start GPU or Modal jobs yourself. A gate costs real money: gate a change you expect to pass.
-- At most $ITERS gates. Commit messages carry the evidence. Finish with `done`.
+- **Local GPU preflight before `gate`.** Whenever your change modifies CUDA/Triton kernels, KV/state cache geometry, or
+  CUDA graph-capture paths, run a fast local 1-step `--smoke-only` load + CUDA graph-capture check via `local_gpu_job`
+  (`$LT job --run $RID --agent $AGENT --spec <job.json>`) before calling `gate` so shape, capture, or unit-test
+  errors are caught immediately instead of spending a full gate attempt.
+- At most $ITERS remote GPU gates (local `$0` Tier-0 preflight failures — pytest, `--smoke-only` load/graph smoke,
+  `arc_engine.json` schema, or Tier-0 `negctl` preflight — receive up to 2 free local fix retries and do not consume
+  `$ITERS`). Commit messages carry the evidence. Finish with `done`.
 
 ## Code style and PR hygiene (follow on every change)
 Write your change so it is clean, modular, and easy to review from the start (these are coding standards, not merge-blocking review gates):
