@@ -4047,16 +4047,25 @@ class Orchestrator:
                         and r["request"] not in self.kar_runs:
                     run(r)
                     judged.add(r["request"])
+        from arc import lean_gates
         g_recs = self.read("gate")
-        judged_g = {r["request"] for r in g_recs if r.get("kind") == "gate_verdict"}
+        verdicts_by_req = {r["request"]: r for r in g_recs if r.get("kind") == "gate_verdict" and r.get("request")}
+        judged_g = set(verdicts_by_req)
         max_par = self._max_parallel_gates()
+        free_limit = lean_gates.tier0_free_retries_limit()
         attempts: dict[str, set[str]] = {}
+        free_tier0: dict[str, int] = {}
         for r in g_recs:
             if r.get("kind") != "gate_requested":
                 continue
             rq = r["request"]
-            seen = attempts.setdefault(r["agent"], set())
-            seen.add(rq)  # include completed and running attempts, even after a restart
+            ag = r["agent"]
+            prior_v = verdicts_by_req.get(rq)
+            if prior_v is not None and lean_gates.is_tier0_local_failure(prior_v) and free_tier0.get(ag, 0) < free_limit:
+                free_tier0[ag] = free_tier0.get(ag, 0) + 1
+                continue
+            seen = attempts.setdefault(ag, set())
+            seen.add(rq)  # include completed and running charged attempts, even after a restart
             if rq in judged_g or rq in self.gate_threads:
                 continue
             if len(seen) > self.spec.lanes.max_iterations:
@@ -4071,8 +4080,11 @@ class Orchestrator:
                 judged_g.add(rq)
                 continue
             if max_par <= 1:
-                self.run_gate(r)
+                stored = self.run_gate(r)
                 judged_g.add(rq)
+                if stored and lean_gates.is_tier0_local_failure(stored) and free_tier0.get(ag, 0) < free_limit:
+                    seen.discard(rq)
+                    free_tier0[ag] = free_tier0.get(ag, 0) + 1
             elif len(self.gate_threads) < max_par and self._gate_halt is None:
                 th = threading.Thread(target=self._run_gate_bg, args=(r,), name=f"gate-{rq}", daemon=True)
                 self.gate_threads[rq] = th
@@ -4146,10 +4158,13 @@ class Orchestrator:
             return c
 
         if cmd == "gate":
-            attempts = {r["request"] for r in self.read("gate") if r.get("kind") == "gate_requested" and r.get("agent") == agent}
+            from arc import lean_gates
+            g_recs = self.read("gate")
+            attempts = {r["request"] for r in g_recs if r.get("kind") == "gate_requested" and r.get("agent") == agent}
             if request in attempts:
                 return []  # crash after the append but before spool_ingested
-            need(len(attempts) < self.spec.lanes.max_iterations, "max_iterations reached")
+            charged, _ = lean_gates.charged_gate_attempts(g_recs, agent)
+            need(charged < self.spec.lanes.max_iterations, "max_iterations reached")
             need(text(args.get("lever"), 600) and text(args.get("note"), 2000, optional=True), "lever or note invalid")
             c = commit_on_branch()
             lever = start.get("lever") if start.get("lane") not in ("port", "winner") and start.get("lever") \
@@ -4622,7 +4637,7 @@ class Orchestrator:
                         req_nc, ok_nc, why_nc = lean_gates.preflight_negctl_patch(changed)
                         if req_nc and not ok_nc:
                             self.log(f"Tier-0 negctl preflight blocked {req['request']}: {why_nc}")
-                            res = {"error": why_nc}
+                            res = {"error": why_nc, "tier0_local_failure": True}
                 saved_p = self.dir / "jobs" / req["request"] / "result.json"
                 if res is None and not self.dry and saved_p.is_file():
                     try:
@@ -4637,7 +4652,9 @@ class Orchestrator:
                     res = self.engine_job(wt, tag=req["request"], diagnostic=False)
                 ran = res.get("attention_used") or "not recorded"  # the engine's own report, copied as it is
                 if res.get("error"):
-                    v = {"verdict": "failed", "reason": res["error"][:500]}
+                    v = {"verdict": "failed", "reason": str(res["error"])[:500]}
+                    if res.get("tier0_local_failure") or res.get("failure_kind") == "tier0_failed":
+                        v["tier0_local_failure"] = True
                 else:
                     base_commit, base_tag = baseline_id()
                     v, res = self._judge_gate_accuracy(req, wt, res, st.get("phase"))
@@ -4716,6 +4733,14 @@ class Orchestrator:
         if not v.get("review") and (v["verdict"] == "confirmed" or (req.get("lane") == "port" and v["verdict"] == "neutral")):
             v["review"] = self.review_candidate(req)  # only a change that would merge costs a review
         self.guard()
+        from arc import lean_gates
+        if v.get("verdict") == "failed" and lean_gates.is_tier0_local_failure(v):
+            _, prior_free = lean_gates.charged_gate_attempts(
+                self.read("gate"), req["agent"], exclude_request=req["request"]
+            )
+            v = lean_gates.annotate_tier0_retry(
+                v, prior_free_used=prior_free, max_iterations=self.spec.lanes.max_iterations
+            )
         # pass, the run, model and GPU, the engine's report of what ran and the settings: what a capability proof reads
         sha, stored = self.signed_record("gate", "gate_verdict", request=req["request"], agent=req["agent"],
                                          lane=req.get("lane"), lever=req["lever"], change=req.get("change"),

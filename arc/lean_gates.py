@@ -1,7 +1,8 @@
-"""Arc Lean gate helpers: Noise-Aware Pareto judge, conditional paired A/B, and Tier-0 negctl preflight."""
+"""Arc Lean gate helpers: Noise-Aware Pareto judge, conditional paired A/B, Tier-0 negctl preflight, and free local retries."""
 from __future__ import annotations
 
 import math
+import os
 import re
 from typing import Any, Mapping, Sequence
 
@@ -11,6 +12,17 @@ KV_GRAPH_RUNTIME_RE = re.compile(
     re.I,
 )
 CATASTROPHIC_KL_DEFAULT: float = 0.25
+TIER0_FREE_RETRIES_DEFAULT: int = 2
+TIER0_LOCAL_FAILURE_RE = re.compile(
+    r"(?:"
+    r"Tier-0\s+pytest\s+failed"
+    r"|Tier-0\b[^\n]*?\bsmoke\s+failed"
+    r"|Tier-0\s+negctl\s+preflight\s+failed"
+    r"|Unsupported\s+keys\s+in\s+arc_engine\.json"
+    r"|(?:Invalid|Malformed)\s+arc_engine\.json"
+    r")",
+    re.I,
+)
 
 
 def _geomean(vals: Sequence[float]) -> float | None:
@@ -138,3 +150,124 @@ def preflight_negctl_patch(changed_files: Sequence[str], *, is_test_fn=None) -> 
             "without a committed planted-bug .patch negative control",
         )
     return True, True, f"negctl patch present ({patches[0]}) for {len(runtime_hits)} runtime KV/graph file(s)"
+
+
+def tier0_free_retries_limit(env: Mapping[str, str] | None = None) -> int:
+    """Maximum free local Tier-0 fix retries per lane (`ARC_TIER0_FREE_RETRIES`, default 2)."""
+    raw = (os.environ if env is None else env).get("ARC_TIER0_FREE_RETRIES")
+    if raw is None or not str(raw).strip():
+        return TIER0_FREE_RETRIES_DEFAULT
+    try:
+        return max(0, int(str(raw).strip()))
+    except ValueError:
+        return TIER0_FREE_RETRIES_DEFAULT
+
+
+def is_tier0_local_failure(verdict_or_reason: Mapping[str, Any] | str | None) -> bool:
+    """Return True if `verdict_or_reason` is a zero-remote-GPU local Tier-0 preflight failure.
+
+    Matches explicit `tier0_local_failure=True` / `failure_kind='tier0_failed'` flags or local preflight
+    reason strings (`Tier-0 pytest failed`, `Tier-0 ... smoke failed`, `Tier-0 negctl preflight failed`,
+    `Unsupported keys in arc_engine.json`, `Invalid/Malformed arc_engine.json`).
+    """
+    if verdict_or_reason is None:
+        return False
+    if isinstance(verdict_or_reason, str):
+        return bool(TIER0_LOCAL_FAILURE_RE.search(verdict_or_reason))
+    if isinstance(verdict_or_reason, Mapping):
+        verdict = verdict_or_reason.get("verdict")
+        if verdict is not None and verdict != "failed":
+            return False
+        if verdict_or_reason.get("tier0_local_failure") is True:
+            return True
+        if str(verdict_or_reason.get("failure_kind") or "").strip().lower() == "tier0_failed":
+            return True
+        parts: list[str] = []
+        for k in ("reason", "error"):
+            val = verdict_or_reason.get(k)
+            if isinstance(val, str) and val:
+                parts.append(val)
+        blocked = verdict_or_reason.get("blocked")
+        if isinstance(blocked, Sequence) and not isinstance(blocked, (str, bytes)):
+            parts.extend(str(b) for b in blocked if b)
+        return any(TIER0_LOCAL_FAILURE_RE.search(p) for p in parts)
+    return False
+
+
+def charged_gate_attempts(
+    gate_records: Sequence[Mapping[str, Any]],
+    agent: str,
+    *,
+    free_retries: int | None = None,
+    exclude_request: str | None = None,
+) -> tuple[int, int]:
+    """Return `(charged_attempts, free_tier0_used)` for `agent` across `gate_records`.
+
+    Up to `free_retries` (default `ARC_TIER0_FREE_RETRIES`, 2) completed local Tier-0 preflight
+    failures do not consume the lane's `max_iterations` gate budget.
+    """
+    limit = tier0_free_retries_limit() if free_retries is None else max(0, int(free_retries))
+    verdicts: dict[str, Mapping[str, Any]] = {}
+    ordered_reqs: list[str] = []
+    seen_reqs: set[str] = set()
+    for rec in gate_records:
+        kind = rec.get("kind")
+        rq = rec.get("request")
+        if not rq:
+            continue
+        if kind == "gate_verdict":
+            verdicts[rq] = rec
+        elif kind == "gate_requested" and rec.get("agent") == agent and rq != exclude_request:
+            if rq not in seen_reqs:
+                seen_reqs.add(rq)
+                ordered_reqs.append(rq)
+    charged = 0
+    free_used = 0
+    for rq in ordered_reqs:
+        v = verdicts.get(rq)
+        if v is not None and is_tier0_local_failure(v) and free_used < limit:
+            free_used += 1
+        else:
+            charged += 1
+    return charged, free_used
+
+
+def annotate_tier0_retry(
+    verdict: dict[str, Any],
+    *,
+    prior_free_used: int,
+    max_iterations: int,
+    free_retries: int | None = None,
+) -> dict[str, Any]:
+    """Attach free-retry accounting and actionable lane guidance to a local Tier-0 failure verdict."""
+    if not is_tier0_local_failure(verdict):
+        return verdict
+    limit = tier0_free_retries_limit() if free_retries is None else max(0, int(free_retries))
+    out = dict(verdict)
+    out["tier0_local_failure"] = True
+    out["tier0_free_retries_limit"] = limit
+    if prior_free_used < limit:
+        used = prior_free_used + 1
+        left = limit - used
+        out["tier0_free_retry"] = True
+        out["tier0_free_retries_used"] = used
+        out["tier0_free_retries_remaining"] = left
+        out["next"] = (
+            f"FREE local Tier-0 fix retry ({used}/{limit} used, {left} free retry(s) left): "
+            f"this failure did NOT count against your {max_iterations} gate budget. "
+            "Fix the local error, verify with local_gpu_job (--smoke-only) if touching kernels/cache/graphs, "
+            "commit, and re-submit gate."
+        )
+        tag = f"[free Tier-0 local fix retry {used}/{limit}; not charged to max_iterations]"
+        reason = str(out.get("reason") or "")
+        if tag not in reason:
+            out["reason"] = f"{reason} {tag}".strip()[:600]
+    else:
+        out["tier0_free_retry"] = False
+        out["tier0_free_retries_used"] = limit
+        out["tier0_free_retries_remaining"] = 0
+        out["next"] = (
+            f"Free Tier-0 retries exhausted ({limit}/{limit} used): "
+            f"this failure counted against your {max_iterations} gate budget."
+        )
+    return out
